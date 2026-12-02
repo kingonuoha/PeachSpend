@@ -36,6 +36,7 @@ export class RootAutoCaptureHost implements AutoCaptureHostContract {
   private sourceUnsubscribe: (() => void) | null = null;
   private source: AutoCaptureEventSource | null = null;
   private requestedEnabled = false;
+  private activeQueueEvents = true;
   private lifecycle = 0;
   private seenEventIds = new Set<string>();
   private listeners = new Set<(state: AutoCaptureHostState) => void>();
@@ -63,17 +64,34 @@ export class RootAutoCaptureHost implements AutoCaptureHostContract {
   }
 
   start(source?: AutoCaptureEventSource, queueEvents = true): () => void {
-    if (this.source !== (source ?? null)) this.stopSubscription();
-    this.source = source ?? null;
+    const nextSource = source ?? null;
+    const willBeLive = this.requestedEnabled && this.state.permission === 'granted' && nextSource !== null;
+    if (this.source !== nextSource) {
+      if (willBeLive) this.detachSubscription();
+      else this.stopSubscription();
+    }
+    this.source = nextSource;
     this.reconcile(queueEvents);
     return () => this.stop();
   }
 
   syncLifecycle(enabled: boolean, permission: AutoCapturePermission, source?: AutoCaptureEventSource, queueEvents = true): void {
+    const nextSource = source ?? null;
+    const sameSource = this.source === nextSource;
+    const willBeLive = enabled && permission === 'granted' && nextSource !== null;
+    const alreadyLive = Boolean(this.sourceUnsubscribe) && this.requestedEnabled && this.state.enabled && this.state.permission === 'granted';
+
+    if (alreadyLive && willBeLive && sameSource && this.activeQueueEvents === queueEvents) return;
+
     this.requestedEnabled = enabled;
-    this.updateState({ permission });
-    if (this.source !== (source ?? null)) this.stopSubscription();
-    this.source = source ?? null;
+    if (this.state.permission !== permission) this.updateState({ permission });
+    if (!sameSource) {
+      // Keep the active native guard running when app resume rebuilds a fresh
+      // source wrapper for an unchanged enabled+granted state.
+      if (willBeLive) this.detachSubscription();
+      else this.stopSubscription();
+    }
+    this.source = nextSource;
     this.reconcile(queueEvents);
   }
 
@@ -143,18 +161,20 @@ export class RootAutoCaptureHost implements AutoCaptureHostContract {
   }
 
   private reconcile(queueEvents = true): void {
-    if (this.sourceUnsubscribe && this.requestedEnabled && this.state.permission === 'granted' && this.source) return;
-    this.stopSubscription();
-    this.source?.setLifecycle?.(this.requestedEnabled, this.state.permission);
     const live = this.requestedEnabled && this.state.permission === 'granted' && this.source !== null;
+    if (this.sourceUnsubscribe && live && this.activeQueueEvents === queueEvents) return;
     if (!live) {
+      this.stopSubscription();
       this.clearPending();
       this.updateState({ enabled: false, listenerAvailable: false, overlayActive: false, pendingCount: this.totalPending() });
       return;
     }
     const source = this.source;
     if (!source) return;
+    this.detachSubscription();
+    source.setLifecycle?.(true, this.state.permission);
     const lifecycle = this.lifecycle;
+    this.activeQueueEvents = queueEvents;
     this.sourceUnsubscribe = source.subscribe(event => {
       if (lifecycle !== this.lifecycle || !this.isLive()) return;
       if (queueEvents) void this.handleEvent(event);
@@ -163,10 +183,14 @@ export class RootAutoCaptureHost implements AutoCaptureHostContract {
     this.updateState({ enabled: true, listenerAvailable: true });
   }
 
-  private stopSubscription(): void {
+  private detachSubscription(): void {
     this.lifecycle += 1;
     this.sourceUnsubscribe?.();
     this.sourceUnsubscribe = null;
+  }
+
+  private stopSubscription(): void {
+    this.detachSubscription();
     this.source?.setLifecycle?.(false, this.state.permission);
   }
 

@@ -5,6 +5,7 @@ import {
   createParsedAutoCaptureSource,
   createNotificationParser,
   detectTransferDirection,
+  isNonTransactionPromo,
   parseAutoCaptureDetection,
   parseNotificationCandidate,
   resolveSourceDisplayName,
@@ -106,11 +107,14 @@ describe('optional auto-capture source boundary', () => {
     expect(candidate).toMatchObject({ merchant: 'Ebeano', amount: 5000, currency: 'NGN' });
   });
 
-  it('rejects a card ending pattern through the parser without leaking raw text', () => {
+  it('redacts a card ending pattern in memory without leaking raw digits', () => {
     const outcome = createNotificationParser(parseNotificationCandidate).parse(
       { ...notification, text: 'Card ending 1234 charged $42 at Store.' }, source,
     );
-    expect(outcome).toEqual({ status: 'failed', code: 'invalid_notification' });
+    expect(outcome).toMatchObject({
+      status: 'parsed',
+      event: { candidate: { merchant: 'Store', amount: 42, currency: 'USD', source: 'auto_capture' } },
+    });
     expect(JSON.stringify(outcome)).not.toContain('1234');
   });
 
@@ -132,11 +136,35 @@ describe('optional auto-capture source boundary', () => {
     expect(JSON.stringify(outcome)).not.toContain('weekly account');
   });
 
-  it('rejects URLs, identifiers, and oversized notification text at boundary', () => {
-    expect(sanitizeNativeNotification({ ...notification, text: 'Pay at https://merchant.test for $42' })).toBeNull();
-    expect(sanitizeNativeNotification({ ...notification, text: 'Card ending 1234 charge $42' })).toBeNull();
-    expect(sanitizeNativeNotification({ ...notification, text: 'x'.repeat(281) })).toBeNull();
-    expect(JSON.stringify(sanitizeNativeNotification({ ...notification, text: 'x'.repeat(281) }))).not.toContain('x'.repeat(281));
+  it('redacts URLs and sensitive identifiers in memory and enforces the 1200 character boundary', () => {
+    const withUrl = sanitizeNativeNotification({ ...notification, text: 'Paid $42 at Corner Store. Visit https://merchant.test/help' });
+    expect(withUrl).not.toBeNull();
+    expect(withUrl?.text).not.toContain('https://');
+    expect(withUrl?.text).not.toContain('merchant.test');
+    expect(withUrl?.text).toContain('$42');
+    expect(withUrl?.text).toContain('Corner Store');
+
+    const withCard = sanitizeNativeNotification({ ...notification, text: 'Card ending 1234 charged $42 at Store.' });
+    expect(withCard).not.toBeNull();
+    expect(withCard?.text).not.toContain('1234');
+    expect(withCard?.text).toContain('$42');
+
+    const withAccountAndRef = sanitizeNativeNotification({
+      ...notification,
+      text: 'Debit Amt: NGN5,000 Acc: 001****890 Account 0123456789 Ref: 000013261202142299 Desc: City Mart',
+    });
+    expect(withAccountAndRef).not.toBeNull();
+    expect(withAccountAndRef?.text).not.toContain('001****890');
+    expect(withAccountAndRef?.text).not.toContain('0123456789');
+    expect(withAccountAndRef?.text).not.toContain('000013261202142299');
+    expect(withAccountAndRef?.text).toContain('Amt: NGN5,000');
+    expect(withAccountAndRef?.text).toContain('Desc: City Mart');
+
+    expect(sanitizeNativeNotification({ ...notification, text: 'https://promo.example/deal' })).toBeNull();
+    expect(sanitizeNativeNotification({ ...notification, text: '1234567890123456' })).toBeNull();
+    expect(sanitizeNativeNotification({ ...notification, text: 'x'.repeat(320) })).not.toBeNull();
+    expect(sanitizeNativeNotification({ ...notification, text: 'x'.repeat(1201) })).toBeNull();
+    expect(JSON.stringify(sanitizeNativeNotification({ ...notification, text: 'x'.repeat(1201) }))).not.toContain('x'.repeat(1201));
   });
 
   it('normalizes only immutable supported source metadata and rejects stale sources', () => {
@@ -306,5 +334,370 @@ describe('phase 16 direction plus Nigerian field parsing plus friendly names', (
     expect(resolveSourceDisplayName('com.ubanquity.redd.uba')).toBe('UBA Mobile App');
     expect(resolveSourceDisplayName('com.example.smsapp')).toBe('smsapp');
     expect(resolveSourceDisplayName('  ')).toBe('Payment app');
+  });
+});
+
+// Phase 19 D1 pins using fully anonymized fixtures (zero real personal names
+// or real account numbers).
+describe('phase 19 redacting sanitizer, real Nigerian bank/OPay parsing, and promo filtering', () => {
+  const mmsSource: AutoCaptureSourceDescriptor = {
+    id: 'com.android.mms', packageName: 'com.android.mms', displayName: 'Messages', status: 'active',
+  };
+  const gtbankSource: AutoCaptureSourceDescriptor = {
+    id: 'gtbank', packageName: 'com.gtbank.gtworldv1', displayName: 'GTBank', status: 'active',
+  };
+
+  it('parses AccessBank multi-line Desc: SMS with Xiaomi grouped-thread prefix and redacts Acc:', () => {
+    const rawText = [
+      '12 messages | Debit',
+      'Amt: NGN15,000.00',
+      'Acc: 001****890',
+      'Desc: POS PURCHASE/CITY MART LAGOS',
+      'Date: 02-Dec-2026 14:22',
+      'Avail Bal: NGN142,500.00',
+      'Total: NGN142,500.00',
+    ].join('\n');
+
+    const sanitized = sanitizeNativeNotification({
+      id: 'access-multiline',
+      packageName: mmsSource.packageName,
+      title: 'AccessBank',
+      text: rawText,
+      receivedAt: 1000,
+    });
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.text).not.toContain('12 messages');
+    expect(sanitized?.text).not.toContain('001****890');
+    expect(sanitized?.text).toContain('Amt: NGN15,000.00');
+    expect(sanitized?.text).toContain('Desc: POS PURCHASE/CITY MART LAGOS');
+
+    const detected = parseAutoCaptureDetection(
+      { id: 'access-multiline', packageName: mmsSource.packageName, title: 'AccessBank', text: rawText, receivedAt: 1000 },
+      mmsSource,
+    );
+    expect(detected).not.toBeNull();
+    expect(detected?.direction).toBe('debit');
+    expect(detected?.kind).toBe('expense');
+    if (detected?.kind !== 'expense') return;
+    expect(detected.candidate).toMatchObject({
+      merchant: 'POS PURCHASE/CITY MART LAGOS',
+      amount: 15000,
+      currency: 'NGN',
+      note: 'Detected from Messages',
+    });
+  });
+
+  it('supports Narration: and Remarks: fields across multi-line bank SMS alerts', () => {
+    const debitSms = [
+      'Debit Alert',
+      'Amt: NGN4,200.00',
+      'Narration: Airtime topup at MetroTel',
+      'Date: 02-Dec-2026 11:05',
+      'Avail Bal: NGN62,000.00',
+    ].join('\n');
+    const debitDetected = parseAutoCaptureDetection(
+      { id: 'narration-debit', packageName: mmsSource.packageName, text: debitSms, receivedAt: 1010 },
+      mmsSource,
+    );
+    expect(debitDetected).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'MetroTel', amount: 4200, currency: 'NGN' },
+    });
+
+    const creditSms = [
+      'Credit Alert',
+      'Amt: NGN25,000.00',
+      'Remarks: NIP/Transfer from ADAEZE OKAFOR',
+      'Date: 02-Dec-2026 11:30',
+      'Total: NGN87,000.00',
+    ].join('\n');
+    const creditDetected = parseAutoCaptureDetection(
+      { id: 'remarks-credit', packageName: mmsSource.packageName, text: creditSms, receivedAt: 1020 },
+      mmsSource,
+    );
+    expect(creditDetected).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'ADAEZE OKAFOR', amount: 25000, currency: 'NGN', category: AUTO_CAPTURE_INCOME_CATEGORY },
+    });
+  });
+
+  it('routes OPay incoming transfers to credit/income, extracts sender, and strips trailing promo text', () => {
+    const separated = parseAutoCaptureDetection(
+      {
+        id: 'opay-incoming-1',
+        packageName: opaySource.packageName,
+        title: 'Incoming Transfer Successful',
+        text: 'ADAEZE OKAFOR has sent you ₦5,000.00. Get up to 6% bonus on OPay Airtime.',
+        receivedAt: 2000,
+      },
+      opaySource,
+    );
+    expect(separated).not.toBeNull();
+    expect(separated?.direction).toBe('credit');
+    expect(separated?.kind).toBe('income');
+    if (separated?.kind !== 'income') return;
+    expect(separated.candidate).toMatchObject({
+      sourceName: 'ADAEZE OKAFOR',
+      amount: 5000,
+      currency: 'NGN',
+      category: AUTO_CAPTURE_INCOME_CATEGORY,
+      note: 'Detected from OPay',
+    });
+    expect(separated.candidate.sourceName.toLowerCase()).not.toContain('bonus');
+    expect(separated.candidate.sourceName.toLowerCase()).not.toContain('airtime');
+
+    const singleLine = parseAutoCaptureDetection(
+      {
+        id: 'opay-incoming-2',
+        packageName: opaySource.packageName,
+        text: 'Incoming Transfer Successful: CHIDI NWOSU has sent you ₦12,500. Get up to 6% bonus on OPay Airtime.',
+        receivedAt: 2010,
+      },
+      opaySource,
+    );
+    expect(singleLine).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'CHIDI NWOSU', amount: 12500, currency: 'NGN' },
+    });
+
+    const plainSentYou = parseAutoCaptureDetection(
+      {
+        id: 'opay-sent-you',
+        packageName: opaySource.packageName,
+        text: 'SAMUEL EZE sent you ₦3,500.00.',
+        receivedAt: 2020,
+      },
+      opaySource,
+    );
+    expect(plainSentYou).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'SAMUEL EZE', amount: 3500, currency: 'NGN' },
+    });
+
+    const receivedWithPromoTail = parseAutoCaptureDetection(
+      {
+        id: 'opay-received-promo-tail',
+        packageName: opaySource.packageName,
+        text: 'Received ₦10,000.00 from ADAEZE OKAFOR. Get up to 6% bonus on OPay Airtime.',
+        receivedAt: 2030,
+      },
+      opaySource,
+    );
+    expect(receivedWithPromoTail).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'ADAEZE OKAFOR', amount: 10000, currency: 'NGN' },
+    });
+
+    const sentWithPromoTail = parseAutoCaptureDetection(
+      {
+        id: 'opay-sent-promo-tail',
+        packageName: opaySource.packageName,
+        text: 'Sent ₦4,500.00 to CITY MART. Get up to 6% bonus on OPay Airtime.',
+        receivedAt: 2040,
+      },
+      opaySource,
+    );
+    expect(sentWithPromoTail).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'CITY MART', amount: 4500, currency: 'NGN' },
+    });
+
+    expect(detectTransferDirection('You sent NGN 25,000 to John Okoro.')).toBe('debit');
+    expect(detectTransferDirection('ADAEZE OKAFOR has sent you ₦5,000.00.')).toBe('credit');
+  });
+
+  it('parses OPay OWealth Interest Earned as credit/income with the non-generic title', () => {
+    const earned = parseAutoCaptureDetection(
+      {
+        id: 'opay-owealth-1',
+        packageName: opaySource.packageName,
+        title: 'OWealth Interest Earned',
+        text: 'You earned ₦125.50 interest on your OWealth balance today.',
+        receivedAt: 2100,
+      },
+      opaySource,
+    );
+    expect(earned).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: {
+        sourceName: 'OWealth Interest Earned',
+        amount: 125.5,
+        currency: 'NGN',
+        note: 'Detected from OPay',
+      },
+    });
+
+    const creditedToBalance = parseAutoCaptureDetection(
+      {
+        id: 'opay-owealth-2',
+        packageName: opaySource.packageName,
+        title: 'OWealth Interest Earned',
+        text: '₦125.50 interest has been credited to your OWealth balance.',
+        receivedAt: 2110,
+      },
+      opaySource,
+    );
+    expect(creditedToBalance).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'OWealth Interest Earned', amount: 125.5, currency: 'NGN' },
+    });
+  });
+
+  it('filters out non-transaction promos even for registry packages like OPay', () => {
+    const promos: { id: string; title: string; text: string }[] = [
+      {
+        id: 'promo-loan-limit',
+        title: 'Loan Limit Increased',
+        text: 'You are eligible for up to ₦500,000 loan limit at EaseMoni. Apply now!',
+      },
+      {
+        id: 'promo-credit-limit',
+        title: 'Credit Limit Unlocked',
+        text: 'Unlock ₦150,000 credit limit from Okash today. Apply now!',
+      },
+      {
+        id: 'promo-black-friday',
+        title: 'Black Friday Cashback',
+        text: 'Get up to ₦2,000 cashback at MegaStore when you pay with OPay!',
+      },
+      {
+        id: 'promo-referral',
+        title: 'Invite & Earn',
+        text: 'Invite friends to OPay and earn ₦800 referral bonus today!',
+      },
+      {
+        id: 'promo-daily-quota',
+        title: 'Daily Quota Alert',
+        text: 'Claim your ₦5,000 daily quota bonus on OWealth savings before midnight!',
+      },
+      {
+        id: 'promo-sms-opt-in',
+        title: 'SMS Alerts',
+        text: 'Activate SMS alerts for ₦4 per SMS at OPay to track your account.',
+      },
+    ];
+
+    for (const promo of promos) {
+      expect(isNonTransactionPromo(`${promo.title}\n${promo.text}`)).toBe(true);
+      const input: NativeAutoCaptureNotification = {
+        id: promo.id,
+        packageName: opaySource.packageName,
+        title: promo.title,
+        text: promo.text,
+        receivedAt: 2500,
+      };
+      expect(parseAutoCaptureDetection(input, opaySource)).toBeNull();
+      expect(parseNotificationCandidate(input, opaySource)).toBeNull();
+    }
+  });
+
+  it('redacts Acc:, URLs, and 16-digit ref IDs in long (>280 char) SMS instead of dropping the alert', () => {
+    const longText = [
+      'Debit Alert',
+      'Amt: NGN45,000.00',
+      'Acc: 001****890',
+      'Desc: NIP/TRANSFER TO SOLAR ENERGY SUPPLIES LAGOS BRANCH FOR MONTHLY INVERTER MAINTENANCE',
+      'Ref: 000013261202142299',
+      'Date: 02-Dec-2026 16:45',
+      'Avail Bal: NGN320,450.00',
+      'Total: NGN320,450.00',
+      'For enquiries visit https://bank.example/support or www.bank.example/help',
+    ].join('\n');
+    expect(longText.length).toBeGreaterThan(280);
+    expect(longText.length).toBeLessThan(1200);
+
+    const sanitized = sanitizeNativeNotification({
+      id: 'long-sms-1',
+      packageName: mmsSource.packageName,
+      title: 'AccessBank',
+      text: longText,
+      receivedAt: 3000,
+    });
+    expect(sanitized).not.toBeNull();
+    expect(sanitized?.text).not.toContain('001****890');
+    expect(sanitized?.text).not.toContain('000013261202142299');
+    expect(sanitized?.text).not.toContain('https://');
+    expect(sanitized?.text).not.toContain('www.');
+
+    const detected = parseAutoCaptureDetection(sanitized!, mmsSource);
+    expect(detected).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: {
+        merchant: 'SOLAR ENERGY SUPPLIES LAGOS BRANCH FOR MONTHLY INVERTER MAINTENANCE',
+        amount: 45000,
+        currency: 'NGN',
+      },
+    });
+    expect(JSON.stringify(detected)).not.toContain('001****890');
+    expect(JSON.stringify(detected)).not.toContain('000013261202142299');
+  });
+
+  it('uses safe merchant fallback for clear debit/credit transactions lacking Desc:/Des: and at/to/from', () => {
+    const genericTitleDebit = parseAutoCaptureDetection(
+      {
+        id: 'fallback-generic-title',
+        packageName: opaySource.packageName,
+        title: 'Debit Alert',
+        text: 'Your account was debited ₦7,500.00.',
+        receivedAt: 4000,
+      },
+      opaySource,
+    );
+    expect(genericTitleDebit).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'OPay', amount: 7500, currency: 'NGN' },
+    });
+
+    const specificTitleDebit = parseAutoCaptureDetection(
+      {
+        id: 'fallback-specific-title',
+        packageName: mmsSource.packageName,
+        title: 'AccessBank',
+        text: 'Debit\nAmt: NGN9,000.00\nAcc: 001****890\nDate: 02-Dec-2026\nAvail Bal: NGN50,000.00',
+        receivedAt: 4010,
+      },
+      mmsSource,
+    );
+    expect(specificTitleDebit).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'AccessBank', amount: 9000, currency: 'NGN' },
+    });
+
+    const missingTitleDebit = parseAutoCaptureDetection(
+      {
+        id: 'fallback-missing-title',
+        packageName: gtbankSource.packageName,
+        text: 'Debit Alert: NGN 3,200.00 withdrawn.',
+        receivedAt: 4020,
+      },
+      gtbankSource,
+    );
+    expect(missingTitleDebit).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'GTBank', amount: 3200, currency: 'NGN' },
+    });
+
+    const ambiguousWithoutMerchant = parseAutoCaptureDetection(
+      {
+        id: 'no-fallback-ambiguous',
+        packageName: opaySource.packageName,
+        text: 'NGN 5,000 balance update.',
+        receivedAt: 4030,
+      },
+      opaySource,
+    );
+    expect(ambiguousWithoutMerchant).toBeNull();
   });
 });

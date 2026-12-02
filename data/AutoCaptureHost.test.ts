@@ -179,4 +179,68 @@ describe('RootAutoCaptureHost', () => {
     host.syncLifecycle(true, 'granted', source);
     expect(allowed).toBe(true);
   });
+
+  it('does not churn setLifecycle(false) before setLifecycle(true) on start or same-source resume', async () => {
+    const lifecycleCalls: { enabled: boolean; permission: string }[] = [];
+    const subscribe = vi.fn((listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => {
+      void listener;
+      return vi.fn();
+    });
+    const source = {
+      setLifecycle: (enabled: boolean, permission: 'unsupported' | 'denied' | 'granted') => {
+        lifecycleCalls.push({ enabled, permission });
+      },
+      subscribe,
+    };
+    const host = new RootAutoCaptureHost(repository());
+    host.syncLifecycle(true, 'granted', source, false);
+    host.syncLifecycle(true, 'granted', source, false);
+    host.syncLifecycle(true, 'granted', source, false);
+
+    expect(lifecycleCalls).toEqual([{ enabled: true, permission: 'granted' }]);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(host.getState()).toMatchObject({ enabled: true, permission: 'granted', listenerAvailable: true });
+  });
+
+  it('avoids setLifecycle(false) churn when app resume swaps to a fresh wrapper over the same active adapter', async () => {
+    const adapterLifecycleCalls: { enabled: boolean; permission: string }[] = [];
+    const listeners: ((event: ReturnType<typeof createAutoCaptureEvent>) => void)[] = [];
+    const unsubscribes: ReturnType<typeof vi.fn>[] = [];
+    const makeWrapper = () => ({
+      setLifecycle: (enabled: boolean, permission: 'unsupported' | 'denied' | 'granted') => {
+        adapterLifecycleCalls.push({ enabled, permission });
+      },
+      subscribe: (listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => {
+        listeners.push(listener);
+        const unsubscribe = vi.fn();
+        unsubscribes.push(unsubscribe);
+        return unsubscribe;
+      },
+    });
+
+    const host = new RootAutoCaptureHost(repository());
+    host.syncLifecycle(true, 'granted', makeWrapper(), false);
+    host.syncLifecycle(true, 'granted', makeWrapper(), false);
+
+    expect(adapterLifecycleCalls.every(call => call.enabled === true)).toBe(true);
+    expect(adapterLifecycleCalls).toEqual([
+      { enabled: true, permission: 'granted' },
+      { enabled: true, permission: 'granted' },
+    ]);
+    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
+    expect(listeners).toHaveLength(2);
+
+    // Events emitted from the stale detached wrapper are ignored; events on
+    // the active wrapper are delivered once.
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Stale' }, 10));
+    listeners[1](createAutoCaptureEvent({ ...candidate, merchant: 'Fresh' }, 20));
+    await Promise.resolve();
+    expect(host.claimOverlay()?.candidate.merchant).toBe('Fresh');
+    expect(host.getState().pendingCount).toBe(1);
+
+    // Explicit deactivation still stops the native lifecycle cleanly.
+    host.syncLifecycle(false, 'granted', makeWrapper(), false);
+    expect(adapterLifecycleCalls.at(-1)).toEqual({ enabled: false, permission: 'granted' });
+    expect(host.claimOverlay()).toBeNull();
+  });
 });

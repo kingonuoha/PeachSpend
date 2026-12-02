@@ -23,7 +23,8 @@ export interface NotificationParser {
 }
 
 const UNAVAILABLE_REASON = 'Optional Android notification source is not installed';
-const MAX_NOTIFICATION_TEXT = 280;
+const MAX_NOTIFICATION_TEXT = 1200;
+const MAX_FALLBACK_TITLE_LENGTH = 60;
 // Named registry (Phase 13, FR-22.2). One row per verified banking app; the
 // package ID is the Play Store listing ID, never invented. Display names match
 // the Kotlin supportedPackages plus displayNames exactly; QA verifies parity.
@@ -75,12 +76,25 @@ export function isRegistryPackage(packageName: string): boolean {
 // covers credited, transact covers transaction, pay covers paid and payment,
 // receiv covers receive and received, withdraw covers withdrawal, spend covers
 // spend while spent is listed outright, and balance counts only with the
-// separately required amount (a balance alert with movement). Registry
-// packages parse as today with no keyword required.
-const SHAPED_KEYWORD_PATTERN = /\b(debit|credit|spend|spent|pay|receiv|sent|transfer|withdraw|deposit|transact|balance)\w*/i;
+// separately required amount (a balance alert with movement).
+const SHAPED_KEYWORD_PATTERN = /\b(debit|credit|spend|spent|pay|receiv|sent|transfer|withdraw|deposit|transact|balance|interest\s+earned)\w*/i;
 
 export function passesShapedGate(text: string): boolean {
   return SHAPED_KEYWORD_PATTERN.test(text);
+}
+
+// Phase 19 D1 promo filter. Runs even for named registry packages (such as
+// team.opay.pay) so loan-limit offers, cashback deals, Black Friday/flash
+// sales, referral invites, daily quota ads, and SMS-alert opt-in nudges are
+// dropped when no executed transaction verb or alert header is present.
+const PROMO_SIGNAL_PATTERN =
+  /\b(?:loan\s+limit|credit\s+limit|borrow\s+up\s+to|instant\s+loan|loan\s+offer|pre-?approved\s+loan|eligible\s+for|cashback|black\s+friday|flash\s+(?:sale|promo|deal)|limited[\s-]+time\s+(?:offer|deal|promo)|special\s+(?:offer|deal|promo)|promo(?:tion)?|invite\s+(?:your\s+)?friends?|refer\s+(?:a\s+)?friend|referral\s+bonus|daily\s+quota|bonus\s+quota|quota\s+(?:remaining|left|alert)|target\s+savings|activate\s+sms\s+alerts?|subscribe\s+(?:for|to)\s+sms\s+alerts?|enable\s+sms\s+(?:alerts?|notifications?)|turn\s+on\s+sms\s+alerts?|sms\s+alert\s+service|opt[\s-]+in\s+(?:for|to)\s+sms|win\s+up\s+to|get\s+up\s+to|enjoy\s+up\s+to|earn\s+up\s+to|apply\s+now|claim\s+(?:your\s+)?(?:bonus|reward|quota|offer)|off\s+your\s+next|bonus\s+on\s+your\s+next|discount\s+of)\b/i;
+
+const EXECUTED_TRANSACTION_PATTERN =
+  /\btxn\s*:\s*(?:dr|cr)\b|\b(?:amt|amount)\s*:|\b(?:debit|credit)\s+alert\b|\b(?:debited|credited)\b|\bincoming\s+transfer\b|\b(?:transfer|payment|withdrawal|purchase)\s+successful\b|\binterest\s+earned\b|\b(?:has\s+)?sent\s+you\b|\byou\s+(?:sent|paid|spent|received|withdrew|made\s+a\b)|\b(?:paid|spent|sent|received|withdrawn|withdrawal|charged)\b|(?:^|\n)\s*(?:debit|credit)(?!\s+(?:limit|score|card|offer|facility|promo|line))\b/i;
+
+export function isNonTransactionPromo(text: string): boolean {
+  return PROMO_SIGNAL_PATTERN.test(text) && !EXECUTED_TRANSACTION_PATTERN.test(text);
 }
 
 class UnavailableAutoCaptureSourceAdapter implements NativeAutoCaptureSourceAdapter {
@@ -148,10 +162,11 @@ export function createNotificationParser(
 ): NotificationParser {
   return {
     parse(notification, source) {
-      if (!isSafeNotification(notification)) return { status: 'failed', code: 'invalid_notification' };
-      const candidate = parse(notification, source);
+      const safe = sanitizeNativeNotification(notification);
+      if (!safe) return { status: 'failed', code: 'invalid_notification' };
+      const candidate = parse(safe, source);
       if (!candidate) return { status: 'ignored', code: 'not_transaction' };
-      return { status: 'parsed', event: { id: notification.id || uuid(), receivedAt: notification.receivedAt, candidate } };
+      return { status: 'parsed', event: { id: safe.id || uuid(), receivedAt: safe.receivedAt, candidate } };
     },
   };
 }
@@ -185,14 +200,15 @@ export function createParsedAutoCaptureSource(
       // inside parseNotificationCandidate, never two pipelines.
       unsubscribe = adapter.subscribe(notification => {
         if (!lifecycleEnabled) return;
-        if (!isSafeNotification(notification)) return;
-        const source = byPackage.get(notification.packageName) ?? {
-          id: notification.packageName,
-          packageName: notification.packageName,
-          displayName: resolveSourceDisplayName(notification.packageName),
+        const safe = sanitizeNativeNotification(notification);
+        if (!safe) return;
+        const source = byPackage.get(safe.packageName) ?? {
+          id: safe.packageName,
+          packageName: safe.packageName,
+          displayName: resolveSourceDisplayName(safe.packageName),
           status: 'active' as const,
         };
-        const outcome = parser.parse(notification, source);
+        const outcome = parser.parse(safe, source);
         if (outcome.status === 'parsed') listener(outcome.event);
       });
       return () => {
@@ -214,15 +230,16 @@ const AMOUNT_PREFIX = String.raw`(?:[$€£₦]|USD|EUR|GBP|NGN|N(?=\s*\d))`;
 const AMOUNT_SUFFIX = String.raw`(?:[$€£₦]|USD|EUR|GBP|NGN)`;
 const PREFIX_AMOUNT_PATTERN = new RegExp(`${AMOUNT_PREFIX}\\s*(${AMOUNT_CORE})`, 'i');
 const SUFFIX_AMOUNT_PATTERN = new RegExp(`(${AMOUNT_CORE})\\s*${AMOUNT_SUFFIX}`, 'i');
+const EXPLICIT_AMT_FIELD_PATTERN = new RegExp(`\\b(?:amt|amount)\\s*:\\s*(?:${AMOUNT_PREFIX}\\s*)?(${AMOUNT_CORE})`, 'i');
 // Merchant follows at, to, or from as whole words, so a syllable inside a name
 // can never split it. Trailing context starting with on, with, or using, or a
 // sentence boundary, ends the capture.
 const MERCHANT_PATTERN = /\b(?:at|to|from)\b\s+([^.;|]+?)(?:\s+(?:on|with|using)\b|[.;|]|$)/i;
 
-// Phase 16 D1 direction plus Nigerian field parsing plus friendly names
-// (brief section 4, FR-SHNEW.1, FR-SHNEW.2, FR-SHNEW.4). One shared extractor
-// set serves both the legacy expense parse below and the directed parse, so
-// there is exactly one merchant implementation, never two.
+// Phase 16 D1 + Phase 19 D1 direction plus Nigerian field parsing plus friendly
+// names (brief section 4, FR-SHNEW.1, FR-SHNEW.2, FR-SHNEW.4). One shared
+// extractor set serves both the legacy expense parse below and the directed
+// parse, so there is exactly one merchant implementation, never two.
 export type AutoCaptureDirection = 'debit' | 'credit' | 'ambiguous';
 
 export type ParsedAutoCaptureDetection =
@@ -234,10 +251,22 @@ export type ParsedAutoCaptureDetection =
 // unremembered auto-capture never invents a category name.
 export const AUTO_CAPTURE_INCOME_CATEGORY = 'other';
 
-const DEBIT_SIGNAL_PATTERN = /\btxn\s*:\s*dr\b|\bdebit(?:ed)?\b|\bsent\b|\bpaid\b|\bspent\b/i;
-const CREDIT_SIGNAL_PATTERN = /\btxn\s*:\s*cr\b|\bcredit(?:ed)?\b|\breceived\b/i;
+// Incoming credit patterns must resolve before generic `\bsent\b` debit
+// matching so OPay alerts like "Incoming Transfer Successful: SENDER has sent
+// you ..." always route to credit/income rather than debit/expense.
+const INCOMING_CREDIT_PATTERN =
+  /\bincoming\s+transfer\b|\b(?:has\s+)?sent\s+you\b|\breceived\s+from\b|\bcredit\s+alert\b|\binterest\s+earned\b/i;
+const EXPLICIT_DEBIT_PATTERN =
+  /\btxn\s*:\s*dr\b|\bdebit(?:ed)?\b(?!\s+card\s+(?:offer|promo|deal|application))|\bpaid\b|\bspent\b|\bwithdraw(?:n|al)?\b/i;
+const DEBIT_SIGNAL_PATTERN =
+  /\btxn\s*:\s*dr\b|\bdebit(?:ed)?\b(?!\s+card\s+(?:offer|promo|deal|application))|\bsent\b(?!\s+you\b)|\bpaid\b|\bspent\b|\bwithdraw(?:n|al)?\b/i;
+const CREDIT_SIGNAL_PATTERN =
+  /\btxn\s*:\s*cr\b|\bcredit(?:\s+alert|ed)?\b(?!\s+(?:limit|score|card|offer|facility|line))|\bincoming\s+transfer\b|\b(?:has\s+)?sent\s+you\b|\breceived(?:\s+from)?\b|\binterest\s+earned\b/i;
 
 export function detectTransferDirection(text: string): AutoCaptureDirection {
+  const hasIncomingCredit = INCOMING_CREDIT_PATTERN.test(text);
+  const hasExplicitDebit = EXPLICIT_DEBIT_PATTERN.test(text);
+  if (hasIncomingCredit && !hasExplicitDebit) return 'credit';
   const debit = DEBIT_SIGNAL_PATTERN.test(text);
   const credit = CREDIT_SIGNAL_PATTERN.test(text);
   if (debit && !credit) return 'debit';
@@ -245,10 +274,37 @@ export function detectTransferDirection(text: string): AutoCaptureDirection {
   return 'ambiguous';
 }
 
-// Nigerian bank SMS shape (brief section 3 fixtures). Fields arrive as
-// Key:value pairs on one line, so Des runs until the next known key or the
-// end. acc precedes ac so Acc: never truncates to its first two letters.
-const DES_FIELD_PATTERN = /\bdes\s*:\s*([\s\S]*?)(?=\b(?:acc|amt|bal|date|txn|time|ref|narration|ac)\s*:|$)/i;
+// Nigerian bank SMS shape across both single-line and multi-line alerts.
+// Supports Desc:, Des:, Narration:, and Remarks: and stops before the next
+// structured field label (Amt:, Acc:, Date:, Time:, Avail Bal:, Total:, etc.).
+const DES_FIELD_PATTERN =
+  /\b(?:desc(?:ription)?|des|narration|remarks?)\s*:\s*([\s\S]*?)(?=\b(?:acc(?:ount)?|acct|amt|amount|avail\.?\s*bal(?:ance)?|avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|ledger\s+bal(?:ance)?|bal(?:ance)?|total(?:\s+bal(?:ance)?)?|date|txn|time|ref(?:erence)?|narration|remarks?|desc(?:ription)?|des|ac)\s*:|$)/i;
+
+const EXPLICIT_AMOUNT_OR_BAL_PATTERN =
+  /\b(?:amt|amount|bal(?:ance)?|av(?:ai)?l\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|ledger\s+bal(?:ance)?)\s*:/i;
+
+const DIAL_CLAUSE_PATTERN = /\bDial\s*\*[\d*]*(?:\*[\d*]+)*#?[^\n;|]*/gi;
+const TO_CANCEL_CLAUSE_PATTERN = /\bto\s+cancel\s+SMS\s+Alerts?[^\n;|]*/gi;
+const CANCEL_CLAUSE_PATTERN = /\bcancel\s+SMS\s+Alerts?[^\n;|]*/gi;
+const LOAN_CLAUSE_PATTERN = /\bLoan\?[^\n;|]*/gi;
+const TRAILING_PROMO_SENTENCE_PATTERN =
+  /\b(?:(?:get|enjoy|earn|win|claim|grab|unlock)\s+(?:up\s+to\b|instant\b|free\b|extra\b|more\b|\d+%|(?:a|your)\s+(?:bonus|reward|cashback|discount|quota)\b|(?:[$€£₦]|NGN|USD|EUR|GBP)\s*\d)|(?:invite|refer)\s+(?:your\s+)?(?:friends?|a\s+friend)\b|(?:tap|click)\s+(?:here\s+)?to\s+(?:claim|get|enjoy|win|earn|activate|apply|view|subscribe)\b|for\s+(?:enquiries|inquiries|help|support|complaints)\b|thank\s+you\s+for\s+(?:banking|choosing|using)\b)[^.\n|!]*[.!]?/gi;
+
+const SENT_YOU_SENDER_PATTERN = /(?:^|[.\n|])\s*([^.\n|]{1,80}?)\s+(?:has\s+)?sent\s+you\b/i;
+const LEADING_ALERT_HEADER_PATTERN =
+  /^(?:incoming\s+transfer(?:\s+successful)?|credit\s+alert|debit\s+alert|transfer\s+alert|transaction\s+alert|payment\s+received)\s*[:\-|]?\s*/i;
+const SELF_ACCOUNT_PHRASE_PATTERN =
+  /^(?:your|my)\s+(?:[\w-]+\s+)?(?:account|acct|card|wallet|balance|savings|bank)\b/i;
+const GENERIC_NOTIFICATION_TITLE_PATTERN =
+  /^(?:(?:debit|credit|transaction|transfer|incoming\s+transfer|outgoing\s+transfer|payment|withdrawal|account|bank|balance|sms)\s*(?:alert|notification|successful|received|sent|message|update)?|alert|notification|new\s+messages?|messages?)[!.:]*$/i;
+
+// Leading grouped-thread prefix emitted by Xiaomi/Android Messages when a
+// sender thread holds multiple unread SMS (for example "12 messages | ").
+const GROUPED_THREAD_PREFIX_PATTERN = /^\s*\d+\s+(?:(?:new|unread)\s+)?messages?\s*(?:\||:|\u2022|-)\s*/i;
+const URL_PATTERN = /(?:https?:\/\/|www\.)\S+/gi;
+const ACCOUNT_CARD_IDENTIFIER_PATTERN =
+  /\b(?:(?:card|account|acct|acc)[ \t]*(?:(?:ending(?:[ \t]+in)?|number|no\.?|#)[ \t]*:?[ \t]*|:[ \t]*|[ \t]+)|ac[ \t]*(?:(?:number|no\.?|#)[ \t]*:?[ \t]*|:[ \t]*))(?=(?:[\d*xX.\-]*\d|[\d*xX.\-]*\*{2,}))[\d*xX](?:[.\-]*[\d*xX])+/gi;
+const LONG_DIGIT_REF_PATTERN = /(^|[^\d])\d{13,}(?!\d)/g;
 
 function extractDesField(text: string): string | null {
   const value = text.match(DES_FIELD_PATTERN)?.[1]?.trim();
@@ -258,8 +314,6 @@ function extractDesField(text: string): string | null {
 // Footer starts, in order of the fixtures: a Dial plus star code clause, a
 // cancel tail, and a Loan plus question promo. cleanDesValue cuts the Des
 // value at the first marker, so footer copy never reaches the merchant.
-// stripSmsFooters applies the same cuts plus balance only segments to the
-// whole text before the generic at/to/from fallback runs.
 function cleanDesValue(raw: string): string {
   const cutAt = raw.search(/\bDial\s*\*|\bto\s+cancel\b|\bcancel\s+SMS\b|\bLoan\?/i);
   const truncated = (cutAt >= 0 ? raw.slice(0, cutAt) : raw).replace(/\s+/g, ' ').trim();
@@ -270,51 +324,114 @@ function isFooterText(value: string): boolean {
   return /\bDial\s*\*|\bcancel\s+SMS\b|\bLoan\?/i.test(value);
 }
 
-function isBalanceOnlySegment(segment: string): boolean {
-  return /^\s*(?:Bal|Avl\.?\s*Bal|Available\s+Bal(?:ance)?)\s*:?\s*(?:[A-Z]{0,3}\s?)?[\d,.]+\s*$/i.test(segment);
+function isUsableEntityName(value: string): boolean {
+  const clean = value.trim();
+  if (!clean || isFooterText(clean)) return false;
+  if (SELF_ACCOUNT_PHRASE_PATTERN.test(clean)) return false;
+  if (PREFIX_AMOUNT_PATTERN.test(clean) || SUFFIX_AMOUNT_PATTERN.test(clean)) return false;
+  return /[a-zA-Z]/.test(clean);
+}
+
+function isBalanceOnlySegment(segment: string, hasExplicitAmountOrBal: boolean): boolean {
+  if (/^\s*(?:Bal(?:ance)?|Av(?:ai)?l\.?\s*Bal(?:ance)?|Available\s+Bal(?:ance)?|Ledger\s+Bal(?:ance)?|Total\s+Bal(?:ance)?)\s*:?\s*(?:(?:[$€£₦]|NGN|USD|EUR|GBP|N)\s*)?[\d,.]+\s*$/i.test(segment)) {
+    return true;
+  }
+  if (hasExplicitAmountOrBal && /^\s*Total\s*:?\s*(?:(?:[$€£₦]|NGN|USD|EUR|GBP|N)\s*)?[\d,.]+\s*$/i.test(segment)) {
+    return true;
+  }
+  return false;
+}
+
+function stripFooterAndPromoClauses(text: string): string {
+  return text
+    .replace(DIAL_CLAUSE_PATTERN, ' ')
+    .replace(TO_CANCEL_CLAUSE_PATTERN, ' ')
+    .replace(CANCEL_CLAUSE_PATTERN, ' ')
+    .replace(LOAN_CLAUSE_PATTERN, ' ')
+    .replace(TRAILING_PROMO_SENTENCE_PATTERN, ' ');
 }
 
 function stripSmsFooters(text: string): string {
-  const withoutClauses = text
-    .replace(/\bDial\s*\*[\d*]*(?:\*[\d*]+)*#?[^\n;|]*/gi, ' ')
-    .replace(/\bto\s+cancel\s+SMS\s+Alerts?[^\n;|]*/gi, ' ')
-    .replace(/\bcancel\s+SMS\s+Alerts?[^\n;|]*/gi, ' ')
-    .replace(/\bLoan\?[^\n;|]*/gi, ' ');
-  return withoutClauses
+  const hasExplicitAmountOrBal = EXPLICIT_AMOUNT_OR_BAL_PATTERN.test(text);
+  return stripFooterAndPromoClauses(text)
     .split(/[|\n]/)
-    .filter(segment => !isBalanceOnlySegment(segment))
+    .filter(segment => !isBalanceOnlySegment(segment, hasExplicitAmountOrBal))
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-// Des first, generic fallback second. A Des value that is only footer residue
-// falls through to the generic path, which runs on footer stripped text, so
-// footer only text yields no merchant instead of footer garbage.
+// Des/Desc first, generic fallback second. A Des value that is only footer
+// residue falls through to the generic path, which runs on footer stripped
+// text, so footer only text yields no merchant instead of footer garbage.
 function resolveDesMerchant(desValue: string | null, strippedText: string): string | null {
   if (desValue) {
     const cleaned = cleanDesValue(desValue);
     if (cleaned && !isFooterText(cleaned)) {
       const inner = cleaned.match(MERCHANT_PATTERN)?.[1]?.trim();
-      if (inner && !isFooterText(inner)) return inner;
-      return cleaned;
+      if (inner && isUsableEntityName(inner)) return inner;
+      if (isUsableEntityName(cleaned)) return cleaned;
     }
   }
   const generic = strippedText.match(MERCHANT_PATTERN)?.[1]?.trim();
-  return generic || null;
+  return generic && isUsableEntityName(generic) ? generic : null;
 }
 
-// Income sender, read from the Des value first. Transfer from NAME is the
+function extractSentYouSender(bodyText: string, combinedText: string): string | null {
+  for (const candidateText of [bodyText, combinedText]) {
+    const rawSender = candidateText.match(SENT_YOU_SENDER_PATTERN)?.[1]?.trim();
+    if (!rawSender) continue;
+    const strippedHeader = rawSender.replace(LEADING_ALERT_HEADER_PATTERN, '').trim();
+    const afterColon = strippedHeader.includes(':')
+      ? strippedHeader.slice(strippedHeader.lastIndexOf(':') + 1).trim()
+      : strippedHeader;
+    const resolved = afterColon || strippedHeader;
+    if (resolved && isUsableEntityName(resolved) && !/^you$/i.test(resolved)) return resolved;
+  }
+  return null;
+}
+
+// Income sender, read from the Des/Desc value first. Transfer from NAME is the
 // primary cue; without it the segment before the slash minus its code prefix
 // is the fallback; without either the generic merchant stands in.
 function extractIncomeSourceName(desValue: string | null, fallbackMerchant: string | null): string | null {
   if (desValue) {
     const fromMatch = desValue.match(/\bfrom\s+([^/;|]+?)\s*$/i)?.[1]?.trim();
-    if (fromMatch) return fromMatch;
+    if (fromMatch && isUsableEntityName(fromMatch)) return fromMatch;
     const firstSegment = desValue.split('/')[0].trim().replace(/^[A-Z]{2,}-/, '');
-    if (firstSegment) return firstSegment;
+    if (firstSegment && isUsableEntityName(firstSegment)) return firstSegment;
   }
   return fallbackMerchant;
+}
+
+function isGenericNotificationTitle(title: string): boolean {
+  const clean = title.trim();
+  if (!clean) return true;
+  if (clean.length > MAX_FALLBACK_TITLE_LENGTH) return true;
+  if (GENERIC_NOTIFICATION_TITLE_PATTERN.test(clean)) return true;
+  return PREFIX_AMOUNT_PATTERN.test(clean) || SUFFIX_AMOUNT_PATTERN.test(clean);
+}
+
+function resolveSafeFallbackName(
+  cleanTitle: string,
+  displayName: string,
+  direction: AutoCaptureDirection,
+  hasFooterOnlyDes: boolean,
+): string | null {
+  if (hasFooterOnlyDes || direction === 'ambiguous') return null;
+  if (cleanTitle && !isGenericNotificationTitle(cleanTitle) && isUsableEntityName(cleanTitle)) {
+    return cleanTitle;
+  }
+  return displayName;
+}
+
+function extractAmountToken(stripped: string): string | null {
+  return (
+    stripped.match(EXPLICIT_AMT_FIELD_PATTERN)?.[1] ??
+    stripped.match(PREFIX_AMOUNT_PATTERN)?.[1] ??
+    stripped.match(SUFFIX_AMOUNT_PATTERN)?.[1] ??
+    null
+  );
 }
 
 const PACKAGE_TO_DISPLAY_NAME: ReadonlyMap<string, string> = new Map(
@@ -351,131 +468,213 @@ function normalizeGroupedAmount(raw: string): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+interface PreparedParseContext {
+  cleanTitle: string;
+  bodyWithoutFooters: string;
+  combinedWithoutFooters: string;
+  stripped: string;
+  amount: number;
+  currency: string;
+  displayName: string;
+  desValue: string | null;
+  direction: AutoCaptureDirection;
+  hasFooterOnlyDes: boolean;
+}
+
+function prepareParseContext(
+  notification: NativeAutoCaptureNotification,
+  source: AutoCaptureSourceDescriptor,
+  userCurrency?: string | null,
+): PreparedParseContext | null {
+  const rawTitle = notification.title?.trim() ?? '';
+  const rawText = notification.text.trim();
+  if (!rawText) return null;
+  const rawCombined = rawTitle ? `${rawTitle} ${rawText}` : rawText;
+  if (rawCombined.length > MAX_NOTIFICATION_TEXT) return null;
+
+  const cleanTitle = sanitizeTextFragment(rawTitle);
+  const cleanBody = sanitizeTextFragment(rawText);
+  if (!cleanBody) return null;
+
+  const combined = cleanTitle ? `${cleanTitle}\n${cleanBody}` : cleanBody;
+  if (isNonTransactionPromo(combined)) return null;
+  if (!isRegistryPackage(source.packageName) && !passesShapedGate(combined)) return null;
+
+  const rawDes = extractDesField(combined);
+  const hasFooterOnlyDes = Boolean(rawDes && isFooterText(rawDes) && !cleanDesValue(rawDes));
+  const bodyWithoutFooters = stripFooterAndPromoClauses(cleanBody);
+  const combinedWithoutFooters = stripFooterAndPromoClauses(combined);
+  const stripped = stripSmsFooters(combined);
+
+  const amountToken = extractAmountToken(stripped);
+  if (!amountToken) return null;
+  const amount = normalizeGroupedAmount(amountToken);
+  if (amount === null) return null;
+
+  const currency =
+    inferExplicitCurrency(stripped) ??
+    inferExplicitCurrency(combinedWithoutFooters) ??
+    resolveUserCurrency(userCurrency);
+
+  return {
+    cleanTitle,
+    bodyWithoutFooters,
+    combinedWithoutFooters,
+    stripped,
+    amount,
+    currency,
+    displayName: resolveSourceDisplayName(source.packageName),
+    desValue: extractDesField(stripped),
+    direction: detectTransferDirection(stripped),
+    hasFooterOnlyDes,
+  };
+}
+
 export function parseNotificationCandidate(
   notification: NativeAutoCaptureNotification,
   source: AutoCaptureSourceDescriptor,
   userCurrency?: string | null,
 ): CaptureCandidate | null {
   // Legacy expense only entry, kept for pipeline compatibility (FR-SHNEW.2):
-  // the host and the confirm sheet still consume CaptureCandidate, so this
-  // keeps its signature and expense shape. New work uses
-  // parseAutoCaptureDetection, which shares every extractor below and adds
-  // direction routing. Debit and credit phrasing both parse through the same
-  // amount plus merchant shape; direction is routed by the directed parse,
-  // not here. Packages outside the named registry must additionally pass the
-  // shaped gate (FR-SHNEW.1): a transaction keyword plus the amount plus the
-  // merchant below.
-  const text = `${notification.title ?? ''} ${notification.text}`.trim();
-  if (!isRegistryPackage(source.packageName) && !passesShapedGate(text)) return null;
-  const stripped = stripSmsFooters(text);
-  const amountToken = stripped.match(PREFIX_AMOUNT_PATTERN)?.[1] ?? stripped.match(SUFFIX_AMOUNT_PATTERN)?.[1];
-  if (!amountToken) return null;
-  const amount = normalizeGroupedAmount(amountToken);
-  if (amount === null) return null;
-  const merchant = resolveDesMerchant(extractDesField(stripped), stripped);
+  // shares every sanitizer, promo filter, extractor, and safe fallback rule
+  // with parseAutoCaptureDetection so there is one parser implementation.
+  const ctx = prepareParseContext(notification, source, userCurrency);
+  if (!ctx) return null;
+  const merchant =
+    (ctx.direction === 'credit'
+      ? extractSentYouSender(ctx.bodyWithoutFooters, ctx.combinedWithoutFooters) ??
+        extractIncomeSourceName(ctx.desValue, resolveDesMerchant(ctx.desValue, ctx.stripped))
+      : resolveDesMerchant(ctx.desValue, ctx.stripped)) ??
+    resolveSafeFallbackName(ctx.cleanTitle, ctx.displayName, ctx.direction, ctx.hasFooterOnlyDes);
   if (!merchant) return null;
   return {
     merchant,
-    amount,
-    currency: inferCurrency(stripped, userCurrency),
+    amount: ctx.amount,
+    currency: ctx.currency,
     category: 'other',
     date: notification.receivedAt,
     source: 'auto_capture',
     origin: 'auto_capture',
-    note: `Detected from ${resolveSourceDisplayName(source.packageName)}`,
+    note: `Detected from ${ctx.displayName}`,
   };
 }
 
-// Phase 16 D1 directed parse (brief section 4, FR-SHNEW.4). Debit routes to
-// an expense candidate exactly as the legacy parse above; credit routes to an
-// income candidate with the sender as sourceName, the income category
-// default, the notification time as date, and origin auto_capture for the
-// shared saveIncome boundary. Ambiguous text keeps expense behavior and
-// records the ambiguity in the note, never a guessed direction. Returns null
-// for unparseable text (no amount, no merchant, no sender) exactly like the
-// legacy parse, so the notification parser keeps its ignored outcome.
+// Phase 16 D1 + Phase 19 D1 directed parse (brief section 4, FR-SHNEW.4).
+// Debit routes to an expense candidate; credit routes to an income candidate
+// with the sender as sourceName, the income category default, the notification
+// time as date, and origin auto_capture for the shared saveIncome boundary.
+// Ambiguous text keeps expense behavior and records the ambiguity in the note,
+// never a guessed direction.
 export function parseAutoCaptureDetection(
   notification: NativeAutoCaptureNotification,
   source: AutoCaptureSourceDescriptor,
   userCurrency?: string | null,
 ): ParsedAutoCaptureDetection | null {
-  const text = `${notification.title ?? ''} ${notification.text}`.trim();
-  if (!isRegistryPackage(source.packageName) && !passesShapedGate(text)) return null;
-  const stripped = stripSmsFooters(text);
-  const amountToken = stripped.match(PREFIX_AMOUNT_PATTERN)?.[1] ?? stripped.match(SUFFIX_AMOUNT_PATTERN)?.[1];
-  if (!amountToken) return null;
-  const amount = normalizeGroupedAmount(amountToken);
-  if (amount === null) return null;
-  const currency = inferCurrency(stripped, userCurrency);
-  const displayName = resolveSourceDisplayName(source.packageName);
-  const desValue = extractDesField(stripped);
-  const direction = detectTransferDirection(stripped);
-  if (direction === 'credit') {
-    const sourceName = extractIncomeSourceName(desValue, resolveDesMerchant(desValue, stripped));
+  const ctx = prepareParseContext(notification, source, userCurrency);
+  if (!ctx) return null;
+  if (ctx.direction === 'credit') {
+    const sourceName =
+      extractSentYouSender(ctx.bodyWithoutFooters, ctx.combinedWithoutFooters) ??
+      extractIncomeSourceName(ctx.desValue, resolveDesMerchant(ctx.desValue, ctx.stripped)) ??
+      resolveSafeFallbackName(ctx.cleanTitle, ctx.displayName, ctx.direction, ctx.hasFooterOnlyDes);
     if (!sourceName) return null;
     return {
-      direction,
+      direction: ctx.direction,
       kind: 'income',
       candidate: {
         sourceName,
-        amount,
-        currency,
+        amount: ctx.amount,
+        currency: ctx.currency,
         category: AUTO_CAPTURE_INCOME_CATEGORY,
         date: notification.receivedAt,
-        note: `Detected from ${displayName}`,
+        note: `Detected from ${ctx.displayName}`,
         source: 'auto_capture',
         origin: 'auto_capture',
       },
     };
   }
-  const merchant = resolveDesMerchant(desValue, stripped);
+  const merchant =
+    resolveDesMerchant(ctx.desValue, ctx.stripped) ??
+    resolveSafeFallbackName(ctx.cleanTitle, ctx.displayName, ctx.direction, ctx.hasFooterOnlyDes);
   if (!merchant) return null;
   return {
-    direction,
+    direction: ctx.direction,
     kind: 'expense',
     candidate: {
       merchant,
-      amount,
-      currency,
+      amount: ctx.amount,
+      currency: ctx.currency,
       category: 'other',
       date: notification.receivedAt,
       source: 'auto_capture',
       origin: 'auto_capture',
-      note: direction === 'ambiguous'
-        ? `Detected from ${displayName} (direction unclear, kept as expense)`
-        : `Detected from ${displayName}`,
+      note: ctx.direction === 'ambiguous'
+        ? `Detected from ${ctx.displayName} (direction unclear, kept as expense)`
+        : `Detected from ${ctx.displayName}`,
     },
   };
 }
 
+function stripGroupedThreadPrefix(text: string): string {
+  return text.replace(GROUPED_THREAD_PREFIX_PATTERN, '');
+}
+
+function redactSensitiveText(text: string): string {
+  return text
+    .replace(URL_PATTERN, ' ')
+    .replace(ACCOUNT_CARD_IDENTIFIER_PATTERN, ' ')
+    .replace(LONG_DIGIT_REF_PATTERN, '$1 ');
+}
+
+function normalizeMultilineText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
+function sanitizeTextFragment(raw: string): string {
+  if (!raw.trim()) return '';
+  const withoutThreadPrefix = stripGroupedThreadPrefix(raw.trim());
+  const redacted = redactSensitiveText(withoutThreadPrefix);
+  return normalizeMultilineText(redacted);
+}
+
+// Phase 19 D1 redacting sanitizer (native parity rule with Kotlin):
+// Rejects only when id, packageName, or text is missing, when receivedAt is
+// invalid, when combined length exceeds 1200 chars, or when redaction leaves
+// empty text. Leading grouped-thread prefixes (such as "12 messages | ") are
+// stripped, and URLs, masked/unmasked account or card references, and 13+
+// digit reference/session IDs are redacted in memory rather than dropping the
+// entire bank alert. Raw notification text is never logged or persisted.
 export function sanitizeNativeNotification(notification: NativeAutoCaptureNotification): NativeAutoCaptureNotification | null {
-  if (!isSafeNotification(notification)) return null;
-  return { id: notification.id.slice(0, 100), packageName: notification.packageName, text: notification.text.trim(), title: notification.title?.trim(), receivedAt: notification.receivedAt };
+  if (!notification.id || !notification.packageName || !notification.text.trim()) return null;
+  if (!(notification.receivedAt > 0 && Number.isFinite(notification.receivedAt))) return null;
+  const rawTitle = notification.title?.trim() ?? '';
+  const rawText = notification.text.trim();
+  const rawCombined = rawTitle ? `${rawTitle} ${rawText}` : rawText;
+  if (rawCombined.length > MAX_NOTIFICATION_TEXT) return null;
+
+  const cleanText = sanitizeTextFragment(rawText);
+  if (!cleanText) return null;
+  const cleanTitle = sanitizeTextFragment(rawTitle);
+
+  return {
+    id: notification.id.slice(0, 100),
+    packageName: notification.packageName,
+    text: cleanText,
+    title: cleanTitle || undefined,
+    receivedAt: notification.receivedAt,
+  };
 }
 
-// Native parity rule, recorded exactly: reject when the id, package name, or
-// non-blank text is missing, when the combined title plus text exceeds 280
-// chars, when the combined signal contains a URL (http://, https://, www.) or
-// a card or account identifier (card/account followed by an ending, number, or
-// digit run, or any 13 to 19 digit run), or when receivedAt is not a positive
-// finite timestamp. Plain amounts are never stripped or redacted; the check
-// only rejects, and a rejection returns null without logging raw text. This
-// mirrors the corrected Kotlin sanitizer, which must apply the same bound and
-// the same URL and identifier rejections and must not delete digit runs that
-// form real amounts.
-function isSafeNotification(notification: NativeAutoCaptureNotification): boolean {
-  const combined = `${notification.title ?? ''} ${notification.text}`;
-  if (!notification.id || !notification.packageName || !notification.text.trim()) return false;
-  if (combined.length > MAX_NOTIFICATION_TEXT || /https?:\/\/|www\.|\b(?:card|account)\s*(?:ending|number|no\.?|#)?\s*\d{2,}|\b\d{13,19}\b/i.test(combined)) return false;
-  return notification.receivedAt > 0 && Number.isFinite(notification.receivedAt);
-}
-
-function inferCurrency(text: string, userCurrency?: string | null): string {
+function inferExplicitCurrency(text: string): string | null {
   if (/€|EUR/i.test(text)) return 'EUR';
   if (/£|GBP/i.test(text)) return 'GBP';
   if (/₦|NGN/i.test(text) || /(?:^|\s)N(?=\s*\d)/.test(text)) return 'NGN';
   if (/\$|USD/i.test(text)) return 'USD';
-  return resolveUserCurrency(userCurrency);
+  return null;
 }
 
 export function getUnavailableReason(): string { return UNAVAILABLE_REASON; }
