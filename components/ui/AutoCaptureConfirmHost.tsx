@@ -8,7 +8,12 @@ import { useReduceMotion } from '../../hooks/useReduceMotion';
 import { RootAutoCaptureHost } from '../../data/AutoCaptureHost';
 import type { AutoCaptureEvent, AutoCaptureEventSource, AutoCaptureHostState, CaptureCandidate, CaptureRepository, DuplicateMatch } from '../../data/contracts';
 import { databaseService } from '../../services/DatabaseService';
-import { createNativeAutoCaptureAdapter } from '../../data/NativeAutoCaptureAdapter';
+import {
+  createNativeAutoCaptureAdapter,
+  pendingNativeDetectionToEvent,
+  subscribeLiveNativeDetections,
+  supportsLiveDetectionEvents,
+} from '../../data/NativeAutoCaptureAdapter';
 import { createNotificationParser, createParsedAutoCaptureSource } from '../../data/AutoCaptureSource';
 import {
   buildIncomeSaveCandidate,
@@ -160,23 +165,44 @@ export default function AutoCaptureConfirmHost() {
         const host = hostRef.current;
         if (!host) return;
         host.setCapability(adapter.capability, sources);
-        const parsed = createParsedAutoCaptureSource(adapter, createNotificationParser(parseDirectedHostCandidate), sources);
-        // Phase 14 M2: the overlay sheet owns foreground detections. A
-        // detection that arrives while the app is backgrounded becomes a
-        // queued draft plus inbox row plus device ping instead, so one
-        // detection yields exactly one surface and a backgrounded overlay can
-        // never double handle it. Foreground behavior is byte identical.
-        const forwardingSource: AutoCaptureEventSource = {
-          capability: parsed.capability,
-          setLifecycle: (enabled, permissionStatus) => parsed.setLifecycle?.(enabled, permissionStatus),
-          subscribe: listener => parsed.subscribe(event => {
-            if (AppState.currentState === 'active') {
-              listener(event);
-              return;
+        // Phase 14 M2 + Phase 19 M1/M3: single pipeline with zero duplicates.
+        // On Phase 19 native builds, live foreground detections arrive as
+        // parsed-only cross-process events (onLiveDetection) without raw text
+        // crossing IPC. On older builds, iOS, web, or Expo Go, fall back to
+        // the existing parsed notification adapter cleanly.
+        const forwardingSource: AutoCaptureEventSource = supportsLiveDetectionEvents(adapter)
+          ? {
+              capability: adapter.capability,
+              setLifecycle: (enabled, permissionStatus) => adapter.setLifecycle?.(enabled, permissionStatus),
+              subscribe: listener =>
+                subscribeLiveNativeDetections(adapter, detection => {
+                  const liveEvent = pendingNativeDetectionToEvent(detection);
+                  if (AppState.currentState === 'active') {
+                    listener(liveEvent);
+                    return;
+                  }
+                  void raiseBackgroundDetection(liveEvent.candidate, liveEvent.receivedAt);
+                }),
             }
-            void raiseBackgroundDetection(event.candidate, event.receivedAt);
-          }),
-        };
+          : (() => {
+              const parsed = createParsedAutoCaptureSource(
+                adapter,
+                createNotificationParser(parseDirectedHostCandidate),
+                sources,
+              );
+              return {
+                capability: parsed.capability,
+                setLifecycle: (enabled, permissionStatus) => parsed.setLifecycle?.(enabled, permissionStatus),
+                subscribe: listener =>
+                  parsed.subscribe(event => {
+                    if (AppState.currentState === 'active') {
+                      listener(event);
+                      return;
+                    }
+                    void raiseBackgroundDetection(event.candidate, event.receivedAt);
+                  }),
+              };
+            })();
         host.syncLifecycle(settings.auto_capture_enabled === 'true', permission.status, forwardingSource, false);
       });
     };

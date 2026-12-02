@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Phase 14 M2: expanded face of the rich detection alert. Carries the full
-  transaction details (merchant, formatted amount, source app, detected time)
-  with the Confirm, Edit, and Remind later actions rendered as system action
-  buttons by the builder (DecoratedCustomViewStyle keeps the OS chrome: app
-  name, header, expand affordance). Same theming rules as the collapsed face:
-  OS theme text colors, packaged Manrope, sp sizes, dp padding, fluid widths. -->
+<!-- Phase 14 M2 + Phase 19 M1: expanded face of the rich detection alert.
+  Carries full parsed transaction details (merchant, formatted amount, source
+  app, detected time) with Confirm, Edit, and Remind later rendered as system
+  action buttons via DecoratedCustomViewStyle. Colors resolve from explicit
+  values/colors.xml and values-night/colors.xml tokens for high contrast in
+  light and dark shades, using packaged Manrope fonts, sp sizes, dp padding,
+  and fluid widths. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
   android:layout_width="match_parent"
   android:layout_height="wrap_content"
@@ -20,7 +21,7 @@
     android:layout_height="wrap_content"
     android:fontFamily="@font/manrope_semibold"
     android:textSize="12sp"
-    android:textColor="?android:attr/textColorSecondary"
+    android:textColor="@color/autocapture_alert_secondary"
     android:singleLine="true" />
 
   <TextView
@@ -30,7 +31,7 @@
     android:layout_marginTop="4dp"
     android:fontFamily="@font/manrope_semibold"
     android:textSize="22sp"
-    android:textColor="?android:attr/textColorPrimary"
+    android:textColor="@color/autocapture_alert_amount"
     android:singleLine="true" />
 
   <TextView
@@ -40,7 +41,7 @@
     android:layout_marginTop="2dp"
     android:fontFamily="@font/manrope_semibold"
     android:textSize="14sp"
-    android:textColor="?android:attr/textColorPrimary"
+    android:textColor="@color/autocapture_alert_primary"
     android:singleLine="true"
     android:ellipsize="end" />
 
@@ -51,7 +52,7 @@
     android:layout_marginTop="2dp"
     android:fontFamily="@font/manrope_regular"
     android:textSize="12sp"
-    android:textColor="?android:attr/textColorSecondary"
+    android:textColor="@color/autocapture_alert_secondary"
     android:singleLine="true"
     android:ellipsize="end" />
 </LinearLayout>

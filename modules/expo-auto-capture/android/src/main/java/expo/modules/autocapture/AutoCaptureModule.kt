@@ -1,8 +1,11 @@
 package expo.modules.autocapture
 
+import android.app.ActivityManager
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -13,16 +16,35 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class AutoCaptureModule : Module() {
+  private var registeredContext: Context? = null
+  private var ipcReceiver: BroadcastReceiver? = null
+
   override fun definition() = ModuleDefinition {
     Name("ExpoAutoCapture")
-    Events("onNotification", "onAlertAction")
+    Events("onNotification", "onLiveDetection", "onAlertAction", "onDetectionQueued")
+
+    Function("supportsCrossProcessLiveEvents") {
+      true
+    }
 
     OnStartObserving("onNotification") {
       hasNotificationObserver = true
+      syncForegroundObserverFlag(appContext.reactContext)
     }
 
     OnStopObserving("onNotification") {
       hasNotificationObserver = false
+      syncForegroundObserverFlag(appContext.reactContext)
+    }
+
+    OnStartObserving("onLiveDetection") {
+      hasLiveDetectionObserver = true
+      syncForegroundObserverFlag(appContext.reactContext)
+    }
+
+    OnStopObserving("onLiveDetection") {
+      hasLiveDetectionObserver = false
+      syncForegroundObserverFlag(appContext.reactContext)
     }
 
     AsyncFunction("getPermissionState") { mapOf(
@@ -48,12 +70,21 @@ class AutoCaptureModule : Module() {
     AsyncFunction("setLifecycle") { enabled: Boolean, permission: String ->
       val context = appContext.reactContext
       val granted = enabled && permission == "granted"
-      setCaptureEnabled(context, granted)
+      if (context != null) {
+        AutoCaptureFileStore.setCaptureEnabled(context, granted)
+      }
       syncGuardService(context, granted)
       if (context != null) {
         if (granted) {
-          if (isListenerEnabled(context) && !listenerConnected) {
-            requestListenerRebind(context)
+          val listenerGranted = isListenerEnabled(context)
+          val state = AutoCaptureFileStore.readState(context)
+          val connected = isAutoCaptureProcessAlive(context) && state.listenerConnected
+          if (listenerGranted) {
+            if (!connected) {
+              requestListenerRebind(context)
+            } else {
+              AutoCaptureIpc.sendScanActiveBroadcast(context)
+            }
           }
           AutoCaptureKeepAliveScheduler.schedule(context)
         } else {
@@ -74,12 +105,9 @@ class AutoCaptureModule : Module() {
       openAutostartSettings(appContext.reactContext)
     }
 
-    // Phase 14 M2 rich detection alert. The builder posts an expanded custom
-    // notification with Confirm, Edit, and Remind later actions; Confirm and
-    // Remind later land in AutoCaptureAlertReceiver, which records the intent
-    // for the JS drain instead of writing any table. Edit and the content tap
-    // are deep links into the queued draft sheet. All strings arrive
-    // preformatted from JS (parsed fields only); nothing is logged here.
+    // Phase 14 M2 rich detection alert. Posts an expanded custom notification
+    // with Confirm, Edit, and Remind later actions. All strings arrive
+    // preformatted (parsed fields only); nothing is logged here.
     AsyncFunction("showDetectionAlert") { draftId: String, merchant: String, amountText: String, sourceLabel: String, timeText: String ->
       val context = appContext.reactContext
       mapOf("posted" to (context?.let { AutoCaptureDetectionAlert.show(it, draftId, merchant, amountText, sourceLabel, timeText) } ?: false))
@@ -89,48 +117,154 @@ class AutoCaptureModule : Module() {
       appContext.reactContext?.let { AutoCaptureDetectionAlert.cancel(it, draftId) }
     }
 
-    // Drains one durable receiver action per call, oldest first. The JS action
-    // host loops until null. Returns null when nothing is pending.
+    // Drains one durable receiver action per call, oldest first, from the
+    // cross-process file-locked IPC store. Returns null when empty.
     AsyncFunction("consumePendingAlertAction") {
       val context = appContext.reactContext
       context?.let { AutoCaptureAlertReceiver.consumePendingAction(it) }
     }
 
-    // Drains one parsed native detection record per call, oldest first, when
-    // detections arrived while the JS runtime was unloaded. Returns null when empty.
+    // Drains one parsed native detection record per call, oldest first, from
+    // the cross-process file-locked IPC store. Returns null when empty.
     AsyncFunction("consumePendingNativeDetections") {
       val context = appContext.reactContext
       context?.let { PendingDetectionQueue.consumeNext(it) }
     }
 
-    // Phase 14 M1 / Phase 17 setup state for S-22. Reports guard running state
-    // alongside real NotificationListenerService connection state, and nudges
-    // requestRebind when enabled, granted, and currently disconnected.
+    // Phase 14 M1 / Phase 17 / Phase 19 setup state for S-22. Verifies whether
+    // the isolated :autocapture process is actually alive via ActivityManager
+    // so a HyperOS SIGKILL without onListenerDisconnected/onDestroy never
+    // reports stale connected=true or running=true.
     AsyncFunction("getGuardState") {
       val context = appContext.reactContext
-      val captureEnabled = context?.let(::isCaptureEnabled) ?: false
+      val state = context?.let(AutoCaptureFileStore::readState) ?: AutoCaptureFileStore.AutoCaptureState()
+      val captureEnabled = state.captureEnabled
       val listenerGranted = context?.let(::isListenerEnabled) ?: false
-      if (context != null && captureEnabled && listenerGranted && !listenerConnected) {
+      val processAlive = context?.let(::isAutoCaptureProcessAlive) ?: false
+      val connected = processAlive && state.listenerConnected
+      val running = processAlive && state.guardRunning
+      if (context != null && !processAlive && (state.listenerConnected || state.guardRunning)) {
+        AutoCaptureFileStore.updateState(context) { current ->
+          current.copy(listenerConnected = false, guardRunning = false)
+        }
+      }
+      if (context != null && captureEnabled && listenerGranted && !connected) {
         requestListenerRebind(context)
       }
       mapOf(
-        "running" to guardRunning,
-        "connected" to listenerConnected,
+        "running" to running,
+        "connected" to connected,
         "captureEnabled" to captureEnabled,
         "listenerGranted" to listenerGranted,
       )
     }
 
     OnCreate {
-      // Phase 14 M1: the persisted capture toggle must survive process start so
-      // the boot receiver can re arm after reboot. Lifecycle ownership rests
-      // with setLifecycle (JS) plus the boot receiver, never with a reset here.
       listener = this@AutoCaptureModule
+      appContext.reactContext?.let { ctx ->
+        AutoCaptureKeepAliveScheduler.cancelLegacyWorkManager(ctx)
+        registerInternalIpcReceiver(ctx)
+      }
     }
+
     OnDestroy {
       hasNotificationObserver = false
+      hasLiveDetectionObserver = false
+      val ctx = registeredContext ?: appContext.reactContext
+      if (ctx != null) {
+        AutoCaptureFileStore.setForegroundObserverActive(ctx, false)
+      }
+      unregisterInternalIpcReceiver()
       if (listener === this@AutoCaptureModule) listener = null
     }
+  }
+
+  private fun registerInternalIpcReceiver(context: Context) {
+    if (ipcReceiver != null) return
+    val appCtx = context.applicationContext
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(recvContext: Context, intent: Intent) {
+        handleInternalBroadcast(recvContext.applicationContext, intent)
+      }
+    }
+    val filter = IntentFilter().apply {
+      addAction(AutoCaptureIpc.ACTION_LIVE_DETECTION)
+      addAction(AutoCaptureIpc.ACTION_ALERT_ACTION)
+      addAction(AutoCaptureIpc.ACTION_DETECTION_QUEUED)
+    }
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+      } else {
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        appCtx.registerReceiver(receiver, filter)
+      }
+      ipcReceiver = receiver
+      registeredContext = appCtx
+    } catch (_: Exception) {
+      ipcReceiver = null
+      registeredContext = null
+    }
+  }
+
+  private fun unregisterInternalIpcReceiver() {
+    val receiver = ipcReceiver ?: return
+    val ctx = registeredContext
+    ipcReceiver = null
+    registeredContext = null
+    if (ctx != null) {
+      try {
+        ctx.unregisterReceiver(receiver)
+      } catch (_: Exception) {
+        return
+      }
+    }
+  }
+
+  private fun handleInternalBroadcast(context: Context, intent: Intent) {
+    if (!AutoCaptureFileStore.isCaptureEnabled(context)) return
+    when (intent.action) {
+      AutoCaptureIpc.ACTION_LIVE_DETECTION -> {
+        val parsed = AutoCaptureIpc.parseLiveDetectionIntent(intent) ?: return
+        if (hasLiveDetectionObserver) {
+          try {
+            sendEvent("onLiveDetection", AutoCaptureIpc.toJsMap(parsed))
+            return
+          } catch (_: Exception) {
+            // Fall through to durable background queue if bridge is tearing down.
+          }
+        }
+        // Fallback so a detection in transit during backgrounding/lock never drops.
+        enqueueAndAlertDetection(context, parsed, broadcastQueued = false)
+        try {
+          sendEvent("onDetectionQueued", mapOf("draftId" to parsed.draftId))
+        } catch (_: Exception) {
+          return
+        }
+      }
+      AutoCaptureIpc.ACTION_ALERT_ACTION -> {
+        val actionMap = AutoCaptureIpc.parseAlertActionIntent(intent) ?: return
+        try {
+          sendEvent("onAlertAction", actionMap)
+        } catch (_: Exception) {
+          return
+        }
+      }
+      AutoCaptureIpc.ACTION_DETECTION_QUEUED -> {
+        val draftId = intent.getStringExtra("draftId").orEmpty()
+        try {
+          sendEvent("onDetectionQueued", mapOf("draftId" to draftId))
+        } catch (_: Exception) {
+          return
+        }
+      }
+    }
+  }
+
+  private fun syncForegroundObserverFlag(context: Context?) {
+    if (context == null) return
+    val active = hasLiveDetectionObserver || hasNotificationObserver
+    AutoCaptureFileStore.setForegroundObserverActive(context, active)
   }
 
   private fun isListenerEnabled(): Boolean {
@@ -144,8 +278,7 @@ class AutoCaptureModule : Module() {
   }
 
   companion object {
-    private const val PREFERENCES_NAME = "expo_auto_capture"
-    private const val CAPTURE_ENABLED_KEY = "capture_enabled"
+    private const val AUTOCAPTURE_PROCESS_SUFFIX = ":autocapture"
     private val supportedPackages = listOf(
       "com.google.android.apps.walletnfcrel",
       "com.chase.sig.android",
@@ -236,55 +369,73 @@ class AutoCaptureModule : Module() {
       "com.chippercash" to "Chipper Cash",
       "com.vfd.app" to "Vbank",
     )
+
     @Volatile
     private var listener: AutoCaptureModule? = null
     @Volatile
     private var hasNotificationObserver: Boolean = false
     @Volatile
-    private var guardRunning: Boolean = false
-    @Volatile
-    private var listenerConnected: Boolean = false
-
-    fun setGuardRunning(running: Boolean) {
-      guardRunning = running
-    }
-
-    fun setListenerConnected(connected: Boolean) {
-      listenerConnected = connected
-    }
-
-    fun isListenerConnected(): Boolean = listenerConnected
+    private var hasLiveDetectionObserver: Boolean = false
 
     fun isSupportedPackage(packageName: String): Boolean = supportedPackages.contains(packageName)
     fun sourceId(packageName: String): String = sourceIds[packageName] ?: packageName
     fun registryDisplayName(packageName: String): String? = displayNames[packageName]
     fun displayName(packageName: String): String = displayNames[packageName] ?: "Supported payment app"
 
-    fun publishNotification(payload: Map<String, Any?>) {
-      publishNotification(listener?.appContext?.reactContext, payload)
+    fun isCaptureEnabled(context: Context): Boolean = AutoCaptureFileStore.isCaptureEnabled(context)
+
+    fun isAutoCaptureProcessAlive(context: Context): Boolean {
+      val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+      val target = "${context.packageName}$AUTOCAPTURE_PROCESS_SUFFIX"
+      val processes = try {
+        activityManager.runningAppProcesses
+      } catch (_: Exception) {
+        null
+      } ?: return false
+      return processes.any { it.processName == target }
     }
 
-    fun publishNotification(context: Context?, payload: Map<String, Any?>) {
-      val resolvedContext = context ?: listener?.appContext?.reactContext ?: return
-      if (!isCaptureEnabled(resolvedContext)) return
-
-      val activeModule = listener
-      val activeReactContext = activeModule?.appContext?.reactContext
-      if (activeModule != null && activeReactContext != null && hasNotificationObserver) {
-        try {
-          activeModule.sendEvent("onNotification", payload)
-          return
-        } catch (_: Exception) {
-          // Fall through to zero-drop native handling if the JS bridge is tearing down.
-        }
+    fun isMainProcessForeground(context: Context): Boolean {
+      val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+      val mainProcess = context.packageName
+      val processes = try {
+        activityManager.runningAppProcesses
+      } catch (_: Exception) {
+        null
+      } ?: return false
+      return processes.any {
+        it.processName == mainProcess &&
+          it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
       }
+    }
 
-      val parsed = AutoCaptureNativeParser.parse(payload) ?: return
-      PendingDetectionQueue.enqueue(resolvedContext, parsed)
-      notifyHomeWidgetRefresh(resolvedContext)
+    // Cross-process routing called from :autocapture. Sends ACTION_LIVE_DETECTION
+    // (parsed fields only) ONLY when main is kernel-verified IMPORTANCE_FOREGROUND
+    // AND state.foregroundObserverActive is true; otherwise enqueues durably,
+    // posts the rich alert, broadcasts ACTION_DETECTION_QUEUED, and refreshes widget.
+    fun routeParsedDetection(context: Context, parsed: AutoCaptureNativeParser.ParsedDetection) {
+      val appContext = context.applicationContext
+      val state = AutoCaptureFileStore.readState(appContext)
+      if (!state.captureEnabled) return
+      if (state.foregroundObserverActive && isMainProcessForeground(appContext)) {
+        AutoCaptureIpc.sendLiveDetectionBroadcast(appContext, parsed)
+        return
+      }
+      enqueueAndAlertDetection(appContext, parsed, broadcastQueued = true)
+    }
+
+    fun enqueueAndAlertDetection(
+      context: Context,
+      parsed: AutoCaptureNativeParser.ParsedDetection,
+      broadcastQueued: Boolean = true,
+    ) {
+      val appContext = context.applicationContext
+      val enqueued = PendingDetectionQueue.enqueue(appContext, parsed)
+      if (!enqueued) return
+      notifyHomeWidgetRefresh(appContext)
       val heading = if (parsed.kind == "income") "Income detected" else "Payment detected"
       AutoCaptureDetectionAlert.show(
-        resolvedContext,
+        appContext,
         parsed.draftId,
         parsed.merchant,
         parsed.amountText,
@@ -292,22 +443,10 @@ class AutoCaptureModule : Module() {
         parsed.timeText,
         heading,
       )
+      if (broadcastQueued) {
+        AutoCaptureIpc.sendDetectionQueuedBroadcast(appContext, parsed.draftId)
+      }
     }
-
-    // Phase 14 M2: live delivery of a receiver action intent to JS. Best
-    // effort only; the receiver persists the record first, so a dead runtime
-    // loses nothing and the JS drain picks it up on the next start.
-    fun publishAlertAction(draftId: String, action: String) {
-      val context = listener?.appContext?.reactContext ?: return
-      if (!isCaptureEnabled(context)) return
-      listener?.sendEvent(
-        "onAlertAction",
-        mapOf("draftId" to draftId, "action" to action, "receivedAt" to System.currentTimeMillis().toString()),
-      )
-    }
-
-    fun isCaptureEnabled(context: Context): Boolean = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-      .getBoolean(CAPTURE_ENABLED_KEY, false)
 
     fun isListenerEnabled(context: Context): Boolean {
       val enabled = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners") ?: return false
@@ -317,7 +456,7 @@ class AutoCaptureModule : Module() {
 
     fun requestListenerRebind(context: Context?) {
       if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-      if (!isCaptureEnabled(context) || !isListenerEnabled(context)) return
+      if (!AutoCaptureFileStore.isCaptureEnabled(context) || !isListenerEnabled(context)) return
       try {
         NotificationListenerService.requestRebind(
           ComponentName(context, AutoCaptureNotificationListenerService::class.java),
@@ -327,15 +466,6 @@ class AutoCaptureModule : Module() {
       }
     }
 
-    private fun setCaptureEnabled(context: Context?, enabled: Boolean) {
-      context?.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-        ?.edit()
-        ?.putBoolean(CAPTURE_ENABLED_KEY, enabled)
-        ?.commit()
-    }
-
-    // Battery exemption is directly detectable via PowerManager (API 23 and up).
-    // Below API 23 there is no Doze allowlist, so the check reads as exempt.
     private fun isBatteryExempt(context: Context?): Boolean {
       if (context == null) return false
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true

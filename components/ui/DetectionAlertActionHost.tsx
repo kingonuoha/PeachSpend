@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { AppState } from 'react-native';
 import { databaseService } from '../../services/DatabaseService';
-import { createNativeAutoCaptureAdapter } from '../../data/NativeAutoCaptureAdapter';
+import {
+  createNativeAutoCaptureAdapter,
+  subscribeNativeDetectionQueued,
+} from '../../data/NativeAutoCaptureAdapter';
 import type { CaptureCandidate, IncomeCandidate, PendingAlertAction, SaveResolution } from '../../data/contracts';
 import type { Expense, Income } from '../../types/database';
 import { resolveExpenseSave, resolveIncomeSave } from '../../data/CaptureService';
@@ -9,14 +12,16 @@ import { applyAlertAction } from '../../services/DetectionAlertService';
 import { drainNativeDetections, drainPendingNativeAndAlertActions } from '../../services/NativeDetectionDrainService';
 import { logger } from '../../utils/logger';
 
-// Phase 14 M2 + Phase 17 M2: drains queued native detections into SQLite first,
-// then drains native detection alert actions (Confirm / Snooze) through the
-// shared D1 store boundary. Mounted outside BiometricGate so background-queued
-// detections and alert actions complete without waiting for biometric UI unlock,
-// while rendering nothing itself.
+// Phase 14 M2 + Phase 17 M2 + Phase 19 M3: drains queued native detections into
+// SQLite first, then drains native detection alert actions (Confirm / Snooze)
+// through the shared store boundary. Mounted outside BiometricGate so
+// background-queued detections (including live ACTION_DETECTION_QUEUED and
+// ACTION_ALERT_ACTION broadcasts from :autocapture) complete without waiting
+// for biometric UI unlock, with serialized re-drain and zero duplicates.
 export default function DetectionAlertActionHost() {
   const adapter = useMemo(() => createNativeAutoCaptureAdapter(), []);
   const draining = useRef(false);
+  const pendingRedrain = useRef(false);
 
   useEffect(() => {
     let disposed = false;
@@ -47,20 +52,27 @@ export default function DetectionAlertActionHost() {
     };
 
     const drain = async (): Promise<void> => {
-      if (draining.current) return;
+      if (disposed) return;
+      if (draining.current) {
+        pendingRedrain.current = true;
+        return;
+      }
       draining.current = true;
       try {
-        await drainPendingNativeAndAlertActions({
-          drainNative: () => drainNativeDetections(adapter),
-          consumeNextAction: async () => {
-            if (disposed) return null;
-            return (await adapter.consumePendingAlertAction?.()) ?? null;
-          },
-          applyAction: async action => {
-            if (disposed) return;
-            await apply(action);
-          },
-        });
+        do {
+          pendingRedrain.current = false;
+          await drainPendingNativeAndAlertActions({
+            drainNative: () => drainNativeDetections(adapter),
+            consumeNextAction: async () => {
+              if (disposed) return null;
+              return (await adapter.consumePendingAlertAction?.()) ?? null;
+            },
+            applyAction: async action => {
+              if (disposed) return;
+              await apply(action);
+            },
+          });
+        } while (!disposed && pendingRedrain.current);
       } catch {
         return;
       } finally {
@@ -69,15 +81,19 @@ export default function DetectionAlertActionHost() {
     };
 
     void drain();
-    const subscription = adapter.subscribeAlertActions?.(action => {
-      void drainNativeDetections(adapter).then(() => apply(action));
+    const alertSubscription = adapter.subscribeAlertActions?.(() => {
+      void drain();
+    });
+    const queuedSubscription = subscribeNativeDetectionQueued(adapter, () => {
+      void drain();
     });
     const appState = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') void drain();
     });
     return () => {
       disposed = true;
-      subscription?.();
+      alertSubscription?.();
+      queuedSubscription();
       appState.remove();
     };
   }, [adapter]);

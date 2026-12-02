@@ -6,9 +6,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.UserManager
 
-// Re-arms listener rebind and periodic keep-alive after boot or app update.
-// Never relies on starting a dataSync foreground service from BOOT_COMPLETED on
-// Android 12+ where background FGS starts throw ForegroundServiceStartNotAllowedException.
+// Runs inside android:process=":autocapture". Re-arms listener rebind and
+// lightweight AlarmManager keep-alive after boot or app update without loading
+// React Native. Never starts a dataSync foreground service from BOOT_COMPLETED
+// on Android 12+ where background FGS starts throw
+// ForegroundServiceStartNotAllowedException.
 class AutoCaptureBootReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val action = intent.action ?: return
@@ -23,7 +25,7 @@ class AutoCaptureBootReceiver : BroadcastReceiver() {
     }
 
     val captureEnabled = try {
-      AutoCaptureModule.isCaptureEnabled(context)
+      AutoCaptureFileStore.isCaptureEnabled(context)
     } catch (_: Exception) {
       return
     }
@@ -32,6 +34,9 @@ class AutoCaptureBootReceiver : BroadcastReceiver() {
       return
     }
 
+    AutoCaptureFileStore.updateState(context) { current ->
+      current.copy(listenerConnected = false, guardRunning = false)
+    }
     AutoCaptureModule.requestListenerRebind(context)
     AutoCaptureKeepAliveScheduler.schedule(context)
 

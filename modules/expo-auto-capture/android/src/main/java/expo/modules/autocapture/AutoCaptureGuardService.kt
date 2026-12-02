@@ -10,23 +10,19 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 
-// Phase 14 M1: persistent keep alive for the notification listener. Android may
-// kill a lone NotificationListenerService process under memory pressure, so a
-// lightweight foreground service holds a persistent status bar notice (the OS
-// sanctioned pattern) while capture is enabled. The service carries no overlay,
-// reads no SMS, and opens no network destination. It only re checks the same
-// two gates the listener uses (capture enabled plus listener granted) and stops
-// itself when either gate is off, so disabling capture always removes the
-// notice. M2 owns the rich detection notification; this notice is the static
-// persistent one only.
+// Phase 14 M1 + Phase 19 M1: persistent keep-alive foreground service running
+// inside the lightweight :autocapture process. Carries no overlay, reads no
+// SMS, and opens no network connection. Stops itself cleanly when capture or
+// listener access is turned off, or when Android 15/16 triggers the 6-hour
+// dataSync foreground service timeout callback (onTimeout).
 class AutoCaptureGuardService : Service() {
   override fun onCreate() {
     super.onCreate()
-    AutoCaptureModule.setGuardRunning(true)
+    AutoCaptureFileStore.setGuardRunning(applicationContext, true)
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (!AutoCaptureModule.isCaptureEnabled(this) || !AutoCaptureModule.isListenerEnabled(this)) {
+    if (!AutoCaptureFileStore.isCaptureEnabled(applicationContext) || !AutoCaptureModule.isListenerEnabled(applicationContext)) {
       stopSelf()
       return START_NOT_STICKY
     }
@@ -34,10 +30,15 @@ class AutoCaptureGuardService : Service() {
     return START_STICKY
   }
 
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+    stopSelf()
+  }
+
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onDestroy() {
-    AutoCaptureModule.setGuardRunning(false)
+    AutoCaptureFileStore.setGuardRunning(applicationContext, false)
     super.onDestroy()
   }
 
@@ -88,6 +89,7 @@ class AutoCaptureGuardService : Service() {
         startForeground(NOTICE_ID, notice)
       }
     } catch (_: Exception) {
+      AutoCaptureFileStore.setGuardRunning(applicationContext, false)
       stopSelf()
     }
   }

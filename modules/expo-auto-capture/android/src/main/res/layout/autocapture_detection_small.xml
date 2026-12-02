@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Phase 14 M2: collapsed face of the rich detection alert. The expanded layout
-  carries the transaction details; this row stays compact (merchant plus amount)
-  so the collapsed shade shows the same parsed fields and nothing else. Colors
-  resolve from the OS notification theme (?android:attr) so the row stays
-  readable on light and dark shades. Type is the packaged Manrope pair vendored
-  in res/font (same family the app renders, already a dependency). Sizes are sp,
-  padding dp, no fixed pixel widths: the row stretches to the shade width. -->
+<!-- Phase 14 M2 + Phase 19 M1: collapsed face of the rich detection alert.
+  The expanded layout carries full transaction details; this row stays compact
+  (merchant plus amount) so the collapsed shade shows the same parsed fields
+  and nothing else. Colors resolve from explicit values/colors.xml and
+  values-night/colors.xml tokens so text remains high-contrast on light and
+  dark OEM notification shades (including HyperOS dark mode). Type uses the
+  packaged Manrope pair vendored in res/font. Sizes are sp, padding dp, and
+  widths stay fluid to the shade width. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
   android:layout_width="match_parent"
   android:layout_height="wrap_content"
@@ -28,7 +29,7 @@
       android:layout_height="wrap_content"
       android:fontFamily="@font/manrope_semibold"
       android:textSize="14sp"
-      android:textColor="?android:attr/textColorPrimary"
+      android:textColor="@color/autocapture_alert_primary"
       android:singleLine="true"
       android:ellipsize="end" />
 
@@ -38,7 +39,7 @@
       android:layout_height="wrap_content"
       android:fontFamily="@font/manrope_regular"
       android:textSize="12sp"
-      android:textColor="?android:attr/textColorSecondary"
+      android:textColor="@color/autocapture_alert_secondary"
       android:singleLine="true"
       android:ellipsize="end" />
   </LinearLayout>
@@ -50,6 +51,6 @@
     android:layout_marginStart="12dp"
     android:fontFamily="@font/manrope_semibold"
     android:textSize="16sp"
-    android:textColor="?android:attr/textColorPrimary"
+    android:textColor="@color/autocapture_alert_amount"
     android:singleLine="true" />
 </LinearLayout>

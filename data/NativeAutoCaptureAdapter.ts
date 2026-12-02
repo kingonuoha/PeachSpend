@@ -1,10 +1,12 @@
 import { Platform } from 'react-native';
 import { requireOptionalNativeModule, type EventSubscription } from 'expo-modules-core';
 import type {
+  AutoCaptureEvent,
   AutoCapturePermissionState,
   AutoCapturePermission,
   AutoCaptureSourceDescriptor,
   BatteryExemptionState,
+  CaptureCandidate,
   DetectionAlertContent,
   DetectionAlertPostResult,
   GuardServiceState,
@@ -13,9 +15,13 @@ import type {
   PendingAlertAction,
   PendingNativeDetection,
 } from './contracts';
-import { createOptionalAutoCaptureSourceAdapter, sanitizeNativeNotification } from './AutoCaptureSource';
+import {
+  AUTO_CAPTURE_INCOME_CATEGORY,
+  createOptionalAutoCaptureSourceAdapter,
+  sanitizeNativeNotification,
+} from './AutoCaptureSource';
 
-interface NativeAutoCaptureModule {
+export interface NativeAutoCaptureModule {
   getPermissionState(): Promise<AutoCapturePermissionState>;
   getSupportedSources(): Promise<AutoCaptureSourceDescriptor[]>;
   openSystemSettings(): Promise<void>;
@@ -31,11 +37,22 @@ interface NativeAutoCaptureModule {
   // posted and drain nothing, so the inbox remains the source of truth.
   showDetectionAlert?(draftId: string, merchant: string, amountText: string, sourceLabel: string, timeText: string): Promise<DetectionAlertPostResult>;
   cancelDetectionAlert?(draftId: string): Promise<void>;
-  addListener(eventName: 'onAlertAction', listener: (action: { draftId?: string; action?: string }) => void): EventSubscription;
+  addListener(eventName: 'onAlertAction', listener: (action: { draftId?: string; action?: string; receivedAt?: string }) => void): EventSubscription;
   consumePendingAlertAction?(): Promise<{ draftId?: string; action?: string; receivedAt?: string } | null>;
   // Phase 17 additions. Same optional rule: older native builds return null / false.
   consumePendingNativeDetections?(): Promise<Record<string, unknown> | null>;
   openAutostartSettings?(): Promise<boolean>;
+  // Phase 19 M1/M3 cross-process live & queued event bridge. Optional so older
+  // native builds keep falling back cleanly to onNotification.
+  supportsCrossProcessLiveEvents?(): boolean;
+  addListener(eventName: 'onLiveDetection', listener: (detection: Record<string, unknown>) => void): EventSubscription;
+  addListener(eventName: 'onDetectionQueued', listener: (payload: { draftId?: string }) => void): EventSubscription;
+}
+
+export interface CrossProcessLiveAdapter extends NativeAutoCaptureSourceAdapter {
+  supportsCrossProcessLiveEvents(): boolean;
+  subscribeLiveDetections(listener: (detection: PendingNativeDetection) => void): () => void;
+  subscribeDetectionQueued(listener: () => void): () => void;
 }
 
 function getNativeModule(): NativeAutoCaptureModule | null {
@@ -43,7 +60,7 @@ function getNativeModule(): NativeAutoCaptureModule | null {
   return requireOptionalNativeModule<NativeAutoCaptureModule>('ExpoAutoCapture');
 }
 
-class OptionalNativeAutoCaptureAdapter implements NativeAutoCaptureSourceAdapter {
+class OptionalNativeAutoCaptureAdapter implements CrossProcessLiveAdapter {
   readonly platform = 'android' as const;
   readonly capability = 'available' as const;
 
@@ -61,7 +78,7 @@ class OptionalNativeAutoCaptureAdapter implements NativeAutoCaptureSourceAdapter
 
   async getGuardState(): Promise<GuardServiceState> {
     if (typeof this.nativeModule.getGuardState !== 'function') {
-      return { running: false, captureEnabled: false, listenerGranted: false };
+      return { running: false, connected: false, captureEnabled: false, listenerGranted: false };
     }
     return this.nativeModule.getGuardState();
   }
@@ -121,6 +138,40 @@ class OptionalNativeAutoCaptureAdapter implements NativeAutoCaptureSourceAdapter
     return Boolean(await this.nativeModule.openAutostartSettings());
   }
 
+  supportsCrossProcessLiveEvents(): boolean {
+    if (typeof this.nativeModule.supportsCrossProcessLiveEvents !== 'function') return false;
+    try {
+      return Boolean(this.nativeModule.supportsCrossProcessLiveEvents());
+    } catch {
+      return false;
+    }
+  }
+
+  subscribeLiveDetections(listener: (detection: PendingNativeDetection) => void): () => void {
+    if (!this.supportsCrossProcessLiveEvents()) return () => undefined;
+    try {
+      const subscription = this.nativeModule.addListener('onLiveDetection', raw => {
+        const parsed = parsePendingNativeDetection(raw);
+        if (parsed) listener(parsed);
+      });
+      return () => subscription.remove();
+    } catch {
+      return () => undefined;
+    }
+  }
+
+  subscribeDetectionQueued(listener: () => void): () => void {
+    if (!this.supportsCrossProcessLiveEvents()) return () => undefined;
+    try {
+      const subscription = this.nativeModule.addListener('onDetectionQueued', () => {
+        listener();
+      });
+      return () => subscription.remove();
+    } catch {
+      return () => undefined;
+    }
+  }
+
   subscribe(listener: (notification: NativeAutoCaptureNotification) => void): () => void {
     const subscription = this.nativeModule.addListener('onNotification', notification => {
       const safe = sanitizeNativeNotification(notification);
@@ -134,15 +185,107 @@ class OptionalNativeAutoCaptureAdapter implements NativeAutoCaptureSourceAdapter
   }
 }
 
+function isCrossProcessLiveAdapter(
+  adapter: NativeAutoCaptureSourceAdapter,
+): adapter is CrossProcessLiveAdapter {
+  return (
+    'supportsCrossProcessLiveEvents' in adapter &&
+    typeof adapter.supportsCrossProcessLiveEvents === 'function' &&
+    'subscribeLiveDetections' in adapter &&
+    typeof adapter.subscribeLiveDetections === 'function' &&
+    'subscribeDetectionQueued' in adapter &&
+    typeof adapter.subscribeDetectionQueued === 'function'
+  );
+}
+
+export function createNativeAutoCaptureAdapterFromModule(
+  nativeModule: NativeAutoCaptureModule | null,
+  platform: 'android' | 'ios' = Platform.OS === 'ios' ? 'ios' : 'android',
+): NativeAutoCaptureSourceAdapter {
+  if (platform === 'android' && nativeModule) {
+    return new OptionalNativeAutoCaptureAdapter(nativeModule);
+  }
+  return createOptionalAutoCaptureSourceAdapter(platform);
+}
+
 export function createNativeAutoCaptureAdapter(): NativeAutoCaptureSourceAdapter {
-  const nativeModule = getNativeModule();
-  if (nativeModule) return new OptionalNativeAutoCaptureAdapter(nativeModule);
-  return createOptionalAutoCaptureSourceAdapter(Platform.OS === 'ios' ? 'ios' : 'android');
+  return createNativeAutoCaptureAdapterFromModule(
+    getNativeModule(),
+    Platform.OS === 'ios' ? 'ios' : 'android',
+  );
+}
+
+export function supportsLiveDetectionEvents(adapter: NativeAutoCaptureSourceAdapter): boolean {
+  return (
+    adapter.capability === 'available' &&
+    isCrossProcessLiveAdapter(adapter) &&
+    adapter.supportsCrossProcessLiveEvents()
+  );
+}
+
+export function subscribeLiveNativeDetections(
+  adapter: NativeAutoCaptureSourceAdapter,
+  listener: (detection: PendingNativeDetection) => void,
+): () => void {
+  if (!supportsLiveDetectionEvents(adapter) || !isCrossProcessLiveAdapter(adapter)) {
+    return () => undefined;
+  }
+  return adapter.subscribeLiveDetections(listener);
+}
+
+export function subscribeNativeDetectionQueued(
+  adapter: NativeAutoCaptureSourceAdapter,
+  listener: () => void,
+): () => void {
+  if (!supportsLiveDetectionEvents(adapter) || !isCrossProcessLiveAdapter(adapter)) {
+    return () => undefined;
+  }
+  return adapter.subscribeDetectionQueued(listener);
+}
+
+// Converts a parsed cross-process native detection into the single AutoCaptureEvent
+// shape consumed by RootAutoCaptureHost and AutoCaptureConfirmHost (preserving the
+// income hybrid sourceName + merchant mirror used by AutoCaptureConfirmHost).
+export function pendingNativeDetectionToEvent(detection: PendingNativeDetection): AutoCaptureEvent {
+  if (detection.kind === 'income') {
+    const sourceName = detection.sourceName?.trim() || detection.merchant;
+    const candidate: CaptureCandidate & { sourceName: string } = {
+      merchant: sourceName,
+      amount: detection.amount,
+      currency: detection.currency,
+      category: AUTO_CAPTURE_INCOME_CATEGORY,
+      date: detection.receivedAt,
+      note: detection.note,
+      source: 'auto_capture',
+      origin: 'auto_capture',
+      sourceName,
+    };
+    return {
+      id: detection.draftId,
+      receivedAt: detection.receivedAt,
+      candidate,
+    };
+  }
+
+  return {
+    id: detection.draftId,
+    receivedAt: detection.receivedAt,
+    candidate: {
+      merchant: detection.merchant,
+      amount: detection.amount,
+      currency: detection.currency,
+      category: 'other',
+      date: detection.receivedAt,
+      note: detection.note,
+      source: 'auto_capture',
+      origin: 'auto_capture',
+    },
+  };
 }
 
 // Validates one receiver action record. Anything malformed (missing draft,
 // unknown action, non numeric timestamp) reads as null so a corrupt
-// SharedPreferences slot can never confirm or snooze the wrong draft.
+// record can never confirm or snooze the wrong draft.
 export function parseAlertAction(raw: { draftId?: string; action?: string; receivedAt?: string } | null | undefined): PendingAlertAction | null {
   if (!raw) return null;
   const draftId = raw.draftId?.trim();

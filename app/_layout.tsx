@@ -45,6 +45,21 @@ import { createShareIntentHandoff } from '../utils/shareIntentHandoff';
 
 SplashScreen.preventAutoHideAsync();
 
+// Phase 19 M3: define the background task at module top-level scope so headless
+// Android WorkManager wakes always find a registered executor and finish cleanly
+// without hitting JobScheduler timeouts.
+if (canUseNativeRuntime('expo-background-task')) {
+  TaskManager.defineTask(RECURRING_TASK_NAME, async () => {
+    try {
+      recurringService.resetCheck();
+      await recurringService.checkDueRecurring();
+      return BackgroundTask.BackgroundTaskResult.Success;
+    } catch {
+      return BackgroundTask.BackgroundTaskResult.Failed;
+    }
+  });
+}
+
 type ShareReceiveRoute = HrefInputParams & {
   pathname: '/(share)/receive';
   params: { handoffToken: string };
@@ -287,23 +302,18 @@ export default function RootLayout() {
     return () => sub.remove();
   }, []);
 
-  // Register background task for recurring checks
+  // Register periodic background task for recurring checks (executor is defined
+  // at module top-level scope above so headless Android wakes resolve cleanly).
   React.useEffect(() => {
     if (!canUseNativeRuntime('expo-background-task')) return;
-
-    TaskManager.defineTask(RECURRING_TASK_NAME, async () => {
-      try {
-        await recurringService.checkDueRecurring();
-        return BackgroundTask.BackgroundTaskResult.Success;
-      } catch {
-        return BackgroundTask.BackgroundTaskResult.Failed;
-      }
-    });
 
     const registerBg = async () => {
       try {
         const status = await BackgroundTask.getStatusAsync();
         if (status === BackgroundTask.BackgroundTaskStatus.Restricted) return;
+
+        const alreadyRegistered = await TaskManager.isTaskRegisteredAsync(RECURRING_TASK_NAME);
+        if (alreadyRegistered) return;
 
         await BackgroundTask.registerTaskAsync(RECURRING_TASK_NAME, {
           minimumInterval: 60, // 1 hour
@@ -312,7 +322,7 @@ export default function RootLayout() {
         logger.warn('Background task registration skipped (expected in Expo Go)', 'background_task_registration_failed');
       }
     };
-    registerBg();
+    void registerBg();
   }, []);
 
   return (

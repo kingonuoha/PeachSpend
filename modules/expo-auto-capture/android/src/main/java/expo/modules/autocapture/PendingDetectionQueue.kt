@@ -1,69 +1,22 @@
 package expo.modules.autocapture
 
 import android.content.Context
-import org.json.JSONArray
 import org.json.JSONObject
 
-// Capped ring buffer persisting parsed detection fields only when the JS
-// runtime is dead. Never writes raw notification text or unredacted bodies
-// to SharedPreferences or logs.
+// Capped ring buffer persisting parsed detection fields only through the
+// cross-process file-locked IPC store when the JS runtime is backgrounded or
+// unloaded. Never writes raw notification text or logs anything.
 object PendingDetectionQueue {
-  private const val PREFERENCES_NAME = "expo_auto_capture_pending_detections"
-  private const val QUEUE_KEY = "pending_detections"
-  private const val MAX_ENTRIES = 50
-  private val lock = Any()
-
-  fun enqueue(context: Context, detection: AutoCaptureNativeParser.ParsedDetection) {
-    synchronized(lock) {
-      val entries = readArray(context)
-      for (i in 0 until entries.length()) {
-        val existing = entries.optJSONObject(i) ?: continue
-        if (existing.optString("draftId") == detection.draftId) {
-          return
-        }
-      }
-      while (entries.length() >= MAX_ENTRIES) {
-        entries.remove(0)
-      }
-      entries.put(toJson(detection))
-      writeArray(context, entries)
-    }
+  fun enqueue(context: Context, detection: AutoCaptureNativeParser.ParsedDetection): Boolean {
+    return AutoCaptureFileStore.enqueuePendingDetection(context, toJson(detection))
   }
 
   fun consumeNext(context: Context): Map<String, Any?>? {
-    synchronized(lock) {
-      val entries = readArray(context)
-      while (entries.length() > 0) {
-        val head = entries.optJSONObject(0)
-        entries.remove(0)
-        if (head == null) {
-          writeArray(context, entries)
-          continue
-        }
-        val mapped = toMap(head)
-        writeArray(context, entries)
-        if (mapped != null) return mapped
-      }
-      return null
+    while (true) {
+      val head = AutoCaptureFileStore.consumeNextPendingDetection(context) ?: return null
+      val mapped = toMap(head)
+      if (mapped != null) return mapped
     }
-  }
-
-  private fun readArray(context: Context): JSONArray {
-    val raw = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-      .getString(QUEUE_KEY, null)
-      ?: return JSONArray()
-    return try {
-      JSONArray(raw)
-    } catch (_: Exception) {
-      JSONArray()
-    }
-  }
-
-  private fun writeArray(context: Context, entries: JSONArray) {
-    context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-      .edit()
-      .putString(QUEUE_KEY, entries.toString())
-      .commit()
   }
 
   private fun toJson(detection: AutoCaptureNativeParser.ParsedDetection): JSONObject {

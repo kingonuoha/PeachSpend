@@ -208,22 +208,45 @@ export default function AutoCaptureSettingsScreen() {
       : { background: ts.raw.dangerSoft, color: ts.raw.danger, glyph: <BellOff color={ts.raw.danger} size={18} /> };
 
   const permissionName = isUnsupported ? 'Notification Listener' : 'Android Notification Listener';
+  const listenerConnected = Boolean(isAvailable && listenerActive && guard?.connected === true);
+  const listenerDisconnected = Boolean(isAvailable && listenerActive && guard !== null && guard.connected === false);
+
   const permissionSub = isGranted
-    ? 'System-level access granted.'
+    ? listenerConnected
+      ? 'System-level access granted. Listener connected.'
+      : listenerDisconnected
+        ? 'Access granted, but Android disconnected the listener. Allow Autostart or re-toggle access.'
+        : 'System-level access granted.'
     : isUnsupported
       ? 'Auto-capture is supported on Android only.'
       : !isAvailable
         ? 'Not present in this build. Safely inactive.'
         : 'Notification listener access required.';
 
+  const masterPill = !masterEnabled
+    ? { label: 'Paused', background: ts.raw.dangerSoft, color: ts.raw.danger }
+    : listenerDisconnected
+      ? { label: 'Disconnected', background: ts.raw.warningContainer, color: ts.raw.warningContainerText }
+      : listenerConnected
+        ? { label: 'Connected', background: ts.raw.statusSuccessContainer, color: ts.raw.statusSuccessText }
+        : { label: 'Active', background: ts.raw.statusSuccessContainer, color: ts.raw.statusSuccessText };
+
   const masterSub = !isAvailable
     ? adapter.platform === 'ios'
       ? 'Available on Android only.'
       : 'Not available in this build.'
     : listenerActive
-      ? guard && !guard.running
-        ? 'Background service paused. Reopening the app restarts it.'
-        : 'Background parser enabled. Drafts queue for review.'
+      ? guard === null
+        ? 'Checking background listener status...'
+        : guard.connected === false
+          ? 'Listener disconnected by Android. Enable Autostart or toggle Notification Access to reconnect.'
+          : guard.connected === true
+            ? guard.running
+              ? 'Listener connected. Background parser active and drafts queue for review.'
+              : 'Listener connected. Background parser active; guard service idle.'
+            : !guard.running
+              ? 'Background service paused. Reopening the app restarts it.'
+              : 'Background parser enabled. Drafts queue for review.'
       : masterEnabled
         ? 'Waiting for notification access before drafts can queue.'
         : 'Listener suspended. Notification drafts paused.';
@@ -313,6 +336,11 @@ export default function AutoCaptureSettingsScreen() {
     void adapter.openBatterySettings?.();
   };
 
+  const openAutostartSettings = () => {
+    void Haptics.selectionAsync();
+    void adapter.openAutostartSettings?.();
+  };
+
   // Phase 16 M1 device ping request. Asks Android 13 plus for the popup
   // grant, then re reads the live state so the card reports the OS answer
   // instead of the tap. A refusal changes nothing else.
@@ -400,13 +428,14 @@ export default function AutoCaptureSettingsScreen() {
                     when the master is on, Paused when it is off. Permission
                     access has its own card below, so no second pill is needed. */}
                 <View
+                  accessibilityLabel={`Master status: ${masterPill.label}`}
                   style={[
                     styles.pill,
-                    { backgroundColor: masterEnabled ? ts.raw.statusSuccessContainer : ts.raw.dangerSoft },
+                    { backgroundColor: masterPill.background },
                   ]}
                 >
-                  <Text style={[Typography.micro, { color: masterEnabled ? ts.raw.statusSuccessText : ts.raw.danger, fontFamily: 'Manrope_700Bold' }]}>
-                    {masterEnabled ? 'Active' : 'Paused'}
+                  <Text style={[Typography.micro, { color: masterPill.color, fontFamily: 'Manrope_700Bold' }]}>
+                    {masterPill.label}
                   </Text>
                 </View>
               </View>
@@ -467,6 +496,27 @@ export default function AutoCaptureSettingsScreen() {
               <Text style={[Typography.labelMd, { color: ts.text.error, flex: 1 }]}>
                 The master switch could not be saved. Try again.
               </Text>
+            </View>
+          )}
+
+          {listenerDisconnected && (
+            <View
+              accessibilityRole="alert"
+              accessibilityLabel="Notification listener disconnected"
+              style={[styles.errorBanner, { backgroundColor: ts.bg.error10, borderColor: ts.border.error20 }]}
+            >
+              <CircleAlert color={ts.icon.error} size={20} />
+              <Text style={[Typography.labelMd, { color: ts.text.error, flex: 1 }]}>
+                Notification listener disconnected: Android unbound the listener service. Enable Autostart or re-toggle Notification Access to reconnect.
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Open Autostart Settings"
+                onPress={openAutostartSettings}
+                style={styles.retryHit}
+              >
+                <Text style={[Typography.labelLg, { color: ts.text.error }]}>Autostart</Text>
+              </Pressable>
             </View>
           )}
 
@@ -666,6 +716,33 @@ export default function AutoCaptureSettingsScreen() {
                 <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>
                   {`${autostartGuide.length} brands`}
                 </Text>
+              </View>
+
+              <View
+                accessibilityLabel="Autostart settings shortcut"
+                style={[styles.card, { backgroundColor: ts.bg.surface, borderColor: ts.border.card }]}
+              >
+                <View style={styles.permissionTop}>
+                  <View style={styles.permissionLabelGroup}>
+                    <View style={[styles.permissionIcon, { backgroundColor: neutralTint[0] }]}>
+                      <Smartphone color={neutralTint[1]} size={18} />
+                    </View>
+                    <View style={styles.flex}>
+                      <Text style={[Typography.labelBold, { color: ts.text.onSurface }]}>Autostart Manager</Text>
+                      <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, marginTop: Spacing.s1 }]}>
+                        Allow PeachSpend to restart automatically so Android keeps the listener active in the background.
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+                <PeachButton
+                  title="Open Autostart Settings"
+                  onPress={openAutostartSettings}
+                  variant="secondary"
+                  size="lg"
+                  fullWidth
+                  icon={<ExternalLink color={ts.text.primary} size={18} />}
+                />
               </View>
 
               <View
