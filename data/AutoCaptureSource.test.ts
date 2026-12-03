@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   AUTO_CAPTURE_INCOME_CATEGORY,
+  EXCLUDED_AUTO_CAPTURE_PACKAGE_PREFIXES,
+  EXCLUDED_AUTO_CAPTURE_PACKAGES,
   createOptionalAutoCaptureSourceAdapter,
   createParsedAutoCaptureSource,
   createNotificationParser,
   detectTransferDirection,
+  isExcludedAutoCapturePackage,
   isNonTransactionPromo,
   parseAutoCaptureDetection,
   parseNotificationCandidate,
@@ -699,5 +702,477 @@ describe('phase 19 redacting sanitizer, real Nigerian bank/OPay parsing, and pro
       opaySource,
     );
     expect(ambiguousWithoutMerchant).toBeNull();
+  });
+});
+
+// Phase 20 D1 pins using fully anonymized fixtures (zero real personal names
+// or real account numbers).
+describe('phase 20 precision bare-N, excluded packages, telecom filter, and fallback gate', () => {
+  const mmsSource: AutoCaptureSourceDescriptor = {
+    id: 'com.android.mms', packageName: 'com.android.mms', displayName: 'Messages', status: 'active',
+  };
+  const googleMessagesSource: AutoCaptureSourceDescriptor = {
+    id: 'com.google.android.apps.messaging',
+    packageName: 'com.google.android.apps.messaging',
+    displayName: 'messaging',
+    status: 'active',
+  };
+  const gmailSource: AutoCaptureSourceDescriptor = {
+    id: 'com.google.android.gm', packageName: 'com.google.android.gm', displayName: 'gm', status: 'active',
+  };
+  const geegpaySource: AutoCaptureSourceDescriptor = {
+    id: 'co.raenest.geegpay', packageName: 'co.raenest.geegpay', displayName: 'geegpay', status: 'active',
+  };
+
+  it('excludes all non-financial packages and prefixes while allowing SMS, Gmail, registry banks, and unlisted fintechs', () => {
+    const blockedPackages = [
+      'com.whatsapp',
+      'com.whatsapp.w4b',
+      'org.telegram.messenger',
+      'org.telegram.messenger.web',
+      'com.facebook.orca',
+      'com.facebook.katana',
+      'com.facebook.lite',
+      'com.instagram.android',
+      'com.twitter.android',
+      'com.snapchat.android',
+      'com.discord',
+      'com.zhiliaoapp.musically',
+      'com.ss.android.ugc.trill',
+      'com.linkedin.android',
+      'com.reddit.frontpage',
+      'com.viber.voip',
+      'com.skype.raider',
+      'com.imo.android.imoim',
+      'com.imoapp.myimoapp',
+      'jp.naver.line.android',
+      'com.tencent.mm',
+      'com.Slack',
+      'com.slack',
+      'com.microsoft.teams',
+      'us.zoom.videomeetings',
+      'com.android.chrome',
+      'com.brave.browser',
+      'org.mozilla.firefox',
+      'com.microsoft.emmx',
+      'com.opera.browser',
+      'com.mi.globalbrowser',
+      'com.spotify.music',
+      'com.google.android.youtube',
+      'com.google.android.apps.youtube.music',
+      'com.netflix.mediaclient',
+      'com.duolingo',
+      'com.transsion.healthifit',
+      'android',
+      'com.android.systemui',
+      'com.android.settings',
+      'com.android.vending',
+      'com.google.android.gms',
+      'com.google.android.googlequicksearchbox',
+      'com.google.android.apps.photos',
+      'com.google.android.dialer',
+      'com.android.incallui',
+      'ng.mtn.nextgen',
+      'com.airtel.africa.selfcare',
+      'com.xiaomi.mipicks',
+      'com.xiaomi.account',
+      'com.miui.securitycenter',
+      'com.miui.weather2',
+    ];
+    for (const pkg of blockedPackages) {
+      expect(isExcludedAutoCapturePackage(pkg)).toBe(true);
+    }
+    expect(EXCLUDED_AUTO_CAPTURE_PACKAGES.size).toBe(47);
+    expect(EXCLUDED_AUTO_CAPTURE_PACKAGE_PREFIXES).toEqual(['com.xiaomi.', 'com.miui.']);
+
+    const allowedPackages = [
+      'com.android.mms',
+      'com.google.android.apps.messaging',
+      'com.samsung.android.messaging',
+      'com.google.android.gm',
+      'co.raenest.geegpay',
+      'com.google.android.apps.walletnfcrel',
+      'com.chase.sig.android',
+      'com.paypal.android.p2pmobile',
+      'com.squareup.cash',
+      'com.accessbank.nextgen',
+      'com.firstbank.firstmobile',
+      'com.gtbank.gtworldv1',
+      'com.uba.vericash',
+      'com.ubanquity.redd.uba',
+      'com.zenithBank.eazymoney',
+      'com.interswitchng.www',
+      'com.appzonegroup.fcmb',
+      'com.ceva.ubmobile.stallion',
+      'com.sterlingng.sterlingmobile',
+      'com.wemabank.alat.prod',
+      'com.StanbicMobile',
+      'com.app.ecobank',
+      'com.ecobank.mobileapp5',
+      'team.opay.pay',
+      'com.transsnet.palmpay',
+      'com.moniepoint.personal',
+      'com.moniepoint.business',
+      'com.kudabank.app',
+      'com.lenddo.mobile.paylater',
+      'ng.com.fairmoney.fairmoney',
+      'com.mypaga.customer',
+      'com.chippercash',
+      'com.vfd.app',
+      '',
+      '   ',
+    ];
+    for (const pkg of allowedPackages) {
+      expect(isExcludedAutoCapturePackage(pkg)).toBe(false);
+    }
+  });
+
+  it('rejects excluded chat, social, browser, telecom, and Xiaomi packages across all parser entry points', () => {
+    const excludedExamples = [
+      { packageName: 'com.whatsapp', title: 'Alex Benson', text: 'I paid you in 5 mins, also Debit Alert Amt: NGN 5,000.00 at City Mart.' },
+      { packageName: 'org.telegram.messenger', title: 'Channel', text: 'Debit Alert: NGN 10,000 spent at Mega Store.' },
+      { packageName: 'com.facebook.orca', title: 'Sam Obi', text: 'Sent N5,000 to City Mart.' },
+      { packageName: 'com.twitter.android', title: 'X', text: 'Win 500 or get paid $200 from sponsor.' },
+      { packageName: 'com.android.chrome', title: 'Download complete', text: 'Payment Successful: $42.00 paid at Web Shop.' },
+      { packageName: 'ng.mtn.nextgen', title: 'myMTN', text: 'You paid N1,500 at MTN Data Store.' },
+      { packageName: 'com.airtel.africa.selfcare', title: 'MyAirtel', text: 'Debit Alert: N1,000 spent at Airtel.' },
+      { packageName: 'com.xiaomi.mipicks', title: 'GetApps', text: 'Paid $5.00 at Store.' },
+      { packageName: 'com.miui.securitycenter', title: 'Security', text: 'Data usage alert: paid N500 at Carrier.' },
+    ];
+
+    const adapter = fakeAdapter();
+    const emitted: unknown[] = [];
+    const sourceAdapter = createParsedAutoCaptureSource(
+      adapter,
+      createNotificationParser(parseNotificationCandidate),
+      [opaySource],
+    );
+    sourceAdapter.setLifecycle?.(true, 'granted');
+    sourceAdapter.subscribe(event => emitted.push(event));
+
+    for (const item of excludedExamples) {
+      const descriptor: AutoCaptureSourceDescriptor = {
+        id: item.packageName,
+        packageName: item.packageName,
+        displayName: item.packageName,
+        status: 'active',
+      };
+      const notif: NativeAutoCaptureNotification = {
+        id: `excl-${item.packageName}`,
+        packageName: item.packageName,
+        title: item.title,
+        text: item.text,
+        receivedAt: 5000,
+      };
+      expect(parseNotificationCandidate(notif, descriptor)).toBeNull();
+      expect(parseAutoCaptureDetection(notif, descriptor)).toBeNull();
+      adapter.emit(notif);
+    }
+
+    expect(emitted).toHaveLength(0);
+  });
+
+  it('never parses lowercase n phrases, word-suffix N, or non-currency units as Naira', () => {
+    const falsePositives = [
+      'I will pay you in 5 mins at City Cafe.',
+      'Transfer sent on 12th to Alex Benson.',
+      'Your refund will be credited within 24 hours from Support.',
+      'We paid even 100 guests at the hall.',
+      'You can win 500 rewards from the raffle.',
+      'PAID IN 5 MINS AT CITY CAFE.',
+      'TRANSFER SENT ON 12TH TO ALEX BENSON.',
+      'CREDITED WITHIN 24 HOURS FROM SUPPORT.',
+      'PAID EVEN 100 AT EVENT.',
+      'WIN 500 AT DRAW.',
+      'Debit Alert: n5,000 spent at City Mart.',
+      'Debit Alert: N 500MB spent at Network.',
+      'Debit Alert: N 2.5 GB paid at Carrier.',
+      'Debit Alert: N 100KB spent at App.',
+      'Debit Alert: N 1TB paid at Cloud.',
+      'Debit Alert: N 5 mins paid at Desk.',
+      'Debit Alert: N 1 min paid at Desk.',
+      'Debit Alert: N 2 hrs paid at Garage.',
+      'Debit Alert: N 1 hr paid at Garage.',
+      'Debit Alert: N 24 hours paid at Hotel.',
+      'Debit Alert: N 7 days paid at Gym.',
+      'Debit Alert: N 2 weeks paid at Club.',
+      'Debit Alert: N 6 months paid at Gym.',
+      'Debit Alert: N 2 years paid at Plan.',
+      'Debit Alert: N 50% paid at Store.',
+      'Debit Alert: N 15 km paid at Rider.',
+      'Debit Alert: N 5 kg paid at Market.',
+      'Debit Alert: N 12th paid at Office.',
+      'Debit Alert: Amount: 500MB paid at Carrier.',
+      'Debit Alert: 500 Europe paid at Travel Agency.',
+    ];
+
+    for (const [idx, text] of falsePositives.entries()) {
+      const notif: NativeAutoCaptureNotification = {
+        id: `fp-bare-n-${idx}`,
+        packageName: mmsSource.packageName,
+        title: 'Messages',
+        text,
+        receivedAt: 5100 + idx,
+      };
+      expect(parseAutoCaptureDetection(notif, mmsSource)).toBeNull();
+      expect(parseNotificationCandidate(notif, mmsSource)).toBeNull();
+    }
+  });
+
+  it('enforces currency boundaries in inferCurrency and suffix amounts without breaking valid transactions', () => {
+    const euroWordUsd = parseAutoCaptureDetection(
+      {
+        id: 'usd-euro-mart',
+        packageName: source.packageName,
+        text: 'Debit Alert: $50.00 spent at Euro Mart.',
+        receivedAt: 5200,
+      },
+      source,
+    );
+    expect(euroWordUsd).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'Euro Mart', amount: 50, currency: 'USD' },
+    });
+
+    const suffixBeforeTimeWord = parseAutoCaptureDetection(
+      {
+        id: 'suffix-usd-hours',
+        packageName: source.packageName,
+        text: 'You paid 500 USD hours ago at City Mart.',
+        receivedAt: 5210,
+      },
+      source,
+    );
+    expect(suffixBeforeTimeWord).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'City Mart', amount: 500, currency: 'USD' },
+    });
+
+    const bareNBeforeBalance = parseAutoCaptureDetection(
+      {
+        id: 'bare-n-before-bal',
+        packageName: mmsSource.packageName,
+        title: 'GTBank',
+        text: 'Debit: N5,000 spent at Ebeano. Bal: NGN 50,000.00',
+        receivedAt: 5220,
+      },
+      mmsSource,
+    );
+    expect(bareNBeforeBalance).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'Ebeano', amount: 5000, currency: 'NGN' },
+    });
+
+    const explicitAmtBareN = parseAutoCaptureDetection(
+      {
+        id: 'explicit-amt-bare-n',
+        packageName: mmsSource.packageName,
+        title: 'AccessBank',
+        text: 'Debit Alert Amt: N5,000.00 Bal: NGN 45,000.00',
+        receivedAt: 5230,
+      },
+      mmsSource,
+    );
+    expect(explicitAmtBareN).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'AccessBank', amount: 5000, currency: 'NGN' },
+    });
+  });
+
+  it('rejects telecom promo/data-usage SMS senders and MB/GB usage summaries while allowing real bank data purchases', () => {
+    const telecomSenders = ['MTNN', 'Airtel', 'Airtel-EODN', 'AirtelCyber', 'Glo', '9mobile', 'OPayBonus'];
+    for (const sender of telecomSenders) {
+      const notif: NativeAutoCaptureNotification = {
+        id: `telecom-sender-${sender}`,
+        packageName: googleMessagesSource.packageName,
+        title: sender,
+        text: 'Debit Alert: You paid N500 at Data Store. Avail Bal: NGN 2,000.00',
+        receivedAt: 5300,
+      };
+      expect(parseAutoCaptureDetection(notif, googleMessagesSource)).toBeNull();
+      expect(parseNotificationCandidate(notif, googleMessagesSource)).toBeNull();
+    }
+
+    const dataUsageBodies = [
+      'Your daily data usage is 1.5GB. Remaining data balance: 450MB. Renew with N1,000 at SelfCare.',
+      'Dear customer, you used 500MB today. Your data balance is 1.2GB. Reply STOP to opt out.',
+      'MB/GB usage alert: 850MB used. Paid N500 at Carrier.',
+      'You spent 250MB today. Remaining data: 1.25GB. Top up N500 at Portal.',
+    ];
+    for (const [idx, text] of dataUsageBodies.entries()) {
+      const notif: NativeAutoCaptureNotification = {
+        id: `data-usage-${idx}`,
+        packageName: mmsSource.packageName,
+        text,
+        receivedAt: 5350 + idx,
+      };
+      expect(parseAutoCaptureDetection(notif, mmsSource)).toBeNull();
+      expect(parseNotificationCandidate(notif, mmsSource)).toBeNull();
+    }
+
+    const bankDataBundlePurchase = parseAutoCaptureDetection(
+      {
+        id: 'bank-data-purchase',
+        packageName: mmsSource.packageName,
+        title: 'AccessBank',
+        text: [
+          'Debit',
+          'Amt: NGN1,500.00',
+          'Acc: 001****890',
+          'Desc: MTN 2GB DATA BUNDLE',
+          'Date: 03-Dec-2026 09:15',
+          'Avail Bal: NGN50,000.00',
+        ].join('\n'),
+        receivedAt: 5390,
+      },
+      mmsSource,
+    );
+    expect(bankDataBundlePurchase).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'MTN 2GB DATA BUNDLE', amount: 1500, currency: 'NGN' },
+    });
+  });
+
+  it('restricts non-registry fallback names to structured bank alerts and passes real bank and unlisted fintech alerts', () => {
+    const casualSms = parseAutoCaptureDetection(
+      {
+        id: 'casual-sms-prose',
+        packageName: mmsSource.packageName,
+        title: 'Alex Benson',
+        text: 'I paid N5,000 yesterday.',
+        receivedAt: 5400,
+      },
+      mmsSource,
+    );
+    expect(casualSms).toBeNull();
+
+    const casualUnknownApp = parseAutoCaptureDetection(
+      {
+        id: 'casual-unknown-chat',
+        packageName: 'com.example.chatapp',
+        title: 'Team Group',
+        text: 'We spent $25 earlier today.',
+        receivedAt: 5410,
+      },
+      { id: 'com.example.chatapp', packageName: 'com.example.chatapp', displayName: 'chatapp', status: 'active' },
+    );
+    expect(casualUnknownApp).toBeNull();
+
+    const geegpayIncoming = parseAutoCaptureDetection(
+      {
+        id: 'geegpay-incoming',
+        packageName: geegpaySource.packageName,
+        title: 'Incoming Transfer',
+        text: 'You received $500.00 from Acme Client.',
+        receivedAt: 5420,
+      },
+      geegpaySource,
+    );
+    expect(geegpayIncoming).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'Acme Client', amount: 500, currency: 'USD', category: AUTO_CAPTURE_INCOME_CATEGORY },
+    });
+
+    const geegpayCardPayment = parseAutoCaptureDetection(
+      {
+        id: 'geegpay-card-payment',
+        packageName: geegpaySource.packageName,
+        title: 'Geegpay',
+        text: 'Payment Successful: $49.99 debited from your USD card.',
+        receivedAt: 5430,
+      },
+      geegpaySource,
+    );
+    expect(geegpayCardPayment).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'Geegpay', amount: 49.99, currency: 'USD' },
+    });
+
+    const gmailBankAlert = parseAutoCaptureDetection(
+      {
+        id: 'gmail-bank-alert',
+        packageName: gmailSource.packageName,
+        title: 'AccessBank Alert',
+        text: 'Debit Alert\nAmt: NGN 8,500.00\nDesc: POS PURCHASE/MEGA MART\nAvail Bal: NGN 120,000.00',
+        receivedAt: 5440,
+      },
+      gmailSource,
+    );
+    expect(gmailBankAlert).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'POS PURCHASE/MEGA MART', amount: 8500, currency: 'NGN' },
+    });
+
+    const anonymizedUbaCredit = parseAutoCaptureDetection(
+      {
+        id: 'uba-credit-anon',
+        packageName: mmsSource.packageName,
+        title: 'UBA',
+        text: 'Txn:CR Ac:2XX..31X Amt:NGN 5,000.00 Des:TNF-ADAEZE OKAFOR/Transfer from ADAEZE OKAFOR Date:03-12-2026 08:57 Bal:NGN 24,500.00',
+        receivedAt: 5450,
+      },
+      mmsSource,
+    );
+    expect(anonymizedUbaCredit).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'ADAEZE OKAFOR', amount: 5000, currency: 'NGN', category: AUTO_CAPTURE_INCOME_CATEGORY },
+    });
+
+    const opayIncoming = parseAutoCaptureDetection(
+      {
+        id: 'opay-incoming-p20',
+        packageName: opaySource.packageName,
+        title: 'Incoming Transfer Successful',
+        text: 'CHIDI NWOSU has sent you ₦3,000.00.',
+        receivedAt: 5460,
+      },
+      opaySource,
+    );
+    expect(opayIncoming).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'CHIDI NWOSU', amount: 3000, currency: 'NGN' },
+    });
+
+    const owealthInterest = parseAutoCaptureDetection(
+      {
+        id: 'opay-owealth-p20',
+        packageName: opaySource.packageName,
+        title: 'OWealth Interest Earned',
+        text: 'You earned ₦85.20 interest on your OWealth balance today.',
+        receivedAt: 5470,
+      },
+      opaySource,
+    );
+    expect(owealthInterest).toMatchObject({
+      direction: 'credit',
+      kind: 'income',
+      candidate: { sourceName: 'OWealth Interest Earned', amount: 85.2, currency: 'NGN' },
+    });
+
+    const realBareNDebit = parseAutoCaptureDetection(
+      {
+        id: 'real-bare-n-debit',
+        packageName: mmsSource.packageName,
+        title: 'GTBank',
+        text: 'Debit Alert: N5,000 spent at City Mart.',
+        receivedAt: 5480,
+      },
+      mmsSource,
+    );
+    expect(realBareNDebit).toMatchObject({
+      direction: 'debit',
+      kind: 'expense',
+      candidate: { merchant: 'City Mart', amount: 5000, currency: 'NGN' },
+    });
   });
 });
