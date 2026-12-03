@@ -306,7 +306,7 @@ export default function IncomeEntryScreen() {
         onIncomeSaved: checkForNewAchievements,
         scheduleNotification: (savedCandidate) => {
           if ('sourceName' in savedCandidate) {
-            notificationService.scheduleExpenseNotification(savedCandidate.sourceName, formatCurrency(savedCandidate.amount, savedCandidate.currency));
+            notificationService.scheduleIncomeNotification(savedCandidate.sourceName, formatCurrency(savedCandidate.amount, savedCandidate.currency));
           }
         },
       });

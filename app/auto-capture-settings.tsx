@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -20,7 +20,7 @@ import {
 } from 'lucide-react-native';
 import { useThemeStyles } from '../hooks/useThemeStyles';
 import { CategoryTints, Radii, Spacing, Typography } from '../constants/tokens';
-import { createNativeAutoCaptureAdapter } from '../data/NativeAutoCaptureAdapter';
+import { createNativeAutoCaptureAdapter, subscribeGuardStateChanged } from '../data/NativeAutoCaptureAdapter';
 import { getAutostartGuide } from '../data/AutoCaptureSource';
 import { buildDiagnosticActivity, type AutoCapturePermissionState, type AutoCaptureSourceDescriptor, type BatteryExemptionState, type CaptureEventStatus, type DiagnosticActivityState, type GuardServiceState } from '../data/contracts';
 import { databaseService } from '../services/DatabaseService';
@@ -36,6 +36,10 @@ const MAX_CONTENT_WIDTH = 640;
 // Fitts's Law floor from the locked pair (code.html lines 1390-1393): every
 // interactive row and control stays at or above 44pt at every width.
 const MIN_TOUCH_TARGET = 44;
+// Single follow-up re-read after a disconnected getGuardState() triggers
+// self-healing rebind, covering legacy builds without live onGuardStateChanged
+// events while never starting a polling loop.
+const REBIND_FOLLOW_UP_DELAY_MS = 1500;
 
 // Human labels for the capture_events source column. Unknown values fall through
 // to the raw code rather than a fabricated friendly name.
@@ -109,12 +113,22 @@ export default function AutoCaptureSettingsScreen() {
   const [loadError, setLoadError] = useState(false);
   const [toggleError, setToggleError] = useState(false);
   const adapter = useMemo(() => createNativeAutoCaptureAdapter(), []);
+  const mountedRef = useRef(true);
+  const followUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const refresh = useCallback(async () => {
+  const clearFollowUpTimer = useCallback(() => {
+    if (followUpTimerRef.current) {
+      clearTimeout(followUpTimerRef.current);
+      followUpTimerRef.current = null;
+    }
+  }, []);
+
+  const performRefresh = useCallback(async (): Promise<GuardServiceState | null> => {
     // Battery exemption and guard state only exist on Android builds with the
     // native module. Other platforms keep null so fallback values never render
     // as sensed claims.
     const isNative = adapter.capability === 'available';
+    let resolvedGuard: GuardServiceState | null = null;
     try {
       const [nextPermission, nextSources, nextBattery, nextGuard, nextDevicePing] = await Promise.all([
         adapter.getPermissionState(),
@@ -123,13 +137,16 @@ export default function AutoCaptureSettingsScreen() {
         isNative ? (adapter.getGuardState?.() ?? Promise.resolve(null)) : Promise.resolve(null),
         isNative ? notificationService.getDeviceAlertPermission() : Promise.resolve(null),
       ]);
+      if (!mountedRef.current) return null;
       setPermission(nextPermission);
       setSources(nextSources);
       setBattery(nextBattery);
       setGuard(nextGuard);
       setDevicePing(nextDevicePing);
       setLoadError(false);
+      resolvedGuard = nextGuard;
     } catch {
+      if (!mountedRef.current) return null;
       setLoadError(true);
     }
     // Diagnostic Activity reads real capture_events through the data layer. On a
@@ -138,20 +155,51 @@ export default function AutoCaptureSettingsScreen() {
     if (adapter.capability === 'available') {
       try {
         const repository = await databaseService.getCaptureRepository();
-        setActivity(buildDiagnosticActivity(await repository.listEvents()));
+        const nextActivity = buildDiagnosticActivity(await repository.listEvents());
+        if (!mountedRef.current) return resolvedGuard;
+        setActivity(nextActivity);
       } catch {
+        if (!mountedRef.current) return resolvedGuard;
         setActivity({ status: 'unavailable', errorCode: 'activity_read_failed' });
       }
-    } else {
+    } else if (mountedRef.current) {
       setActivity(null);
     }
-    setLoading(false);
+    if (mountedRef.current) setLoading(false);
+    return resolvedGuard;
   }, [adapter]);
+
+  const refresh = useCallback(async (allowFollowUp = true) => {
+    clearFollowUpTimer();
+    const nextGuard = await performRefresh();
+    if (
+      allowFollowUp &&
+      mountedRef.current &&
+      adapter.capability === 'available' &&
+      nextGuard !== null &&
+      nextGuard.captureEnabled &&
+      nextGuard.listenerGranted &&
+      nextGuard.connected === false
+    ) {
+      followUpTimerRef.current = setTimeout(() => {
+        followUpTimerRef.current = null;
+        if (mountedRef.current) void performRefresh();
+      }, REBIND_FOLLOW_UP_DELAY_MS);
+    }
+  }, [adapter, clearFollowUpTimer, performRefresh]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFollowUpTimer();
+    };
+  }, [clearFollowUpTimer]);
 
   // Initial read on mount. The 0ms timer keeps the async read out of the render
   // body, matching the provider pattern used elsewhere in the app.
   useEffect(() => {
-    const timer = setTimeout(() => { void refresh(); }, 0);
+    const timer = setTimeout(() => { void refresh(true); }, 0);
     return () => clearTimeout(timer);
   }, [refresh]);
 
@@ -159,10 +207,24 @@ export default function AutoCaptureSettingsScreen() {
   // real permission state instead of showing a cached assumption.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', state => {
-      if (state === 'active') void refresh();
+      if (state === 'active') void refresh(true);
     });
     return () => subscription.remove();
   }, [refresh]);
+
+  // Phase 20 M3 live guard state bridge: updates the connected banner the
+  // moment Android binds or unbinds the listener in :autocapture. Degrades
+  // cleanly to a no-op on legacy builds, iOS, web, and Expo Go.
+  useEffect(() => {
+    if (adapter.capability !== 'available') return;
+    return subscribeGuardStateChanged(adapter, update => {
+      if (!mountedRef.current) return;
+      if (update.connected) {
+        clearFollowUpTimer();
+      }
+      setGuard(prev => (prev ? { ...prev, connected: update.connected, running: update.running } : prev));
+    });
+  }, [adapter, clearFollowUpTimer]);
 
   const isAvailable = adapter.capability === 'available';
   const isUnsupported = adapter.capability === 'unsupported';

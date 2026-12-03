@@ -69,6 +69,7 @@ function createMemoryHarness(queue: PendingNativeDetection[]) {
   const deps = {
     consumeNext: async () => queue.shift() ?? null,
     getDraft: async (id: string) => drafts.get(id) ?? null,
+    listPendingDrafts: async () => Array.from(drafts.values()).filter(d => d.status === 'pending'),
     createExpenseDraft: async (input: DetectionDraftInput): Promise<DetectionDraft> => {
       const id = input.id?.trim() || `gen-${drafts.size + 1}`;
       const existing = drafts.get(id);
@@ -229,6 +230,95 @@ describe('drainNativeDetectionsWithDeps', () => {
     expect(count).toBe(1);
     expect(drafts.size).toBe(1);
     expect(rows).toHaveLength(1);
+  });
+
+  it('skips cross-channel expense and income twins within 15 minutes even with different draftIds', async () => {
+    const pushExpense = expenseDetection({
+      draftId: 'native-push-exp-1',
+      packageName: 'team.opay.pay',
+      merchant: 'Riverbank  Cafe',
+      amount: 3500,
+      currency: 'NGN',
+      receivedAt: NOW,
+    });
+    const smsExpenseTwin = expenseDetection({
+      draftId: 'native-sms-exp-2',
+      packageName: 'com.android.mms',
+      appName: 'Messages',
+      merchant: ' riverbank cafe ',
+      amount: 3500,
+      currency: 'ngn',
+      receivedAt: NOW + 5 * 60 * 1000,
+    });
+    const pushIncome = incomeDetection({
+      draftId: 'native-push-inc-1',
+      packageName: 'team.opay.pay',
+      merchant: 'Acme Payroll',
+      sourceName: 'Acme Payroll',
+      amount: 500,
+      currency: 'NGN',
+      receivedAt: NOW + 1000,
+    });
+    const smsIncomeTwin = incomeDetection({
+      draftId: 'native-sms-inc-2',
+      packageName: 'com.android.mms',
+      merchant: 'acme   payroll',
+      sourceName: 'acme   payroll',
+      amount: 500,
+      currency: 'NGN',
+      receivedAt: NOW + 10 * 60 * 1000,
+    });
+    const laterExpense = expenseDetection({
+      draftId: 'native-exp-later-3',
+      packageName: 'team.opay.pay',
+      merchant: 'Riverbank Cafe',
+      amount: 3500,
+      currency: 'NGN',
+      receivedAt: NOW + 16 * 60 * 1000,
+    });
+
+    const { deps, drafts, rows } = createMemoryHarness([
+      pushExpense,
+      smsExpenseTwin,
+      pushIncome,
+      smsIncomeTwin,
+      laterExpense,
+    ]);
+
+    const count = await drainNativeDetectionsWithDeps(deps);
+    expect(count).toBe(3);
+    expect(Array.from(drafts.keys())).toEqual([
+      'native-push-exp-1',
+      'native-push-inc-1',
+      'native-exp-later-3',
+    ]);
+    expect(rows).toHaveLength(3);
+  });
+
+  it('skips draining when a matching pending draft already exists in SQLite prior to drain', async () => {
+    const incomingTwin = incomeDetection({
+      draftId: 'native-sms-inc-dup',
+      packageName: 'com.android.mms',
+      merchant: 'ACME PAYROLL',
+      sourceName: 'ACME PAYROLL',
+      amount: 500,
+      currency: 'NGN',
+      receivedAt: NOW + 60_000,
+    });
+    const { deps, drafts, rows } = createMemoryHarness([incomingTwin]);
+    await deps.createIncomeDraft({
+      id: 'existing-pending-inc',
+      sourceName: 'Acme Payroll',
+      amount: 500,
+      currency: 'NGN',
+      detectedAt: NOW,
+    });
+
+    const count = await drainNativeDetectionsWithDeps(deps);
+    expect(count).toBe(0);
+    expect(drafts.size).toBe(1);
+    expect(drafts.has('native-sms-inc-dup')).toBe(false);
+    expect(rows).toHaveLength(0);
   });
 });
 

@@ -183,7 +183,7 @@ export default function DetectionDraftSheet() {
           // expense-only spend badge path.
           onIncomeSaved: checkForNewAchievements,
           scheduleNotification: saved => {
-            if ('sourceName' in saved) notificationService.scheduleExpenseNotification(saved.sourceName, formatCurrency(saved.amount, saved.currency));
+            if ('sourceName' in saved) notificationService.scheduleIncomeNotification(saved.sourceName, formatCurrency(saved.amount, saved.currency));
           },
         });
         if (rememberRule && incomeCandidate.category !== draft.category) {

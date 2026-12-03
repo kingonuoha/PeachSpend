@@ -4,12 +4,19 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EventSubscription } from 'expo-modules-core';
 import {
   createNativeAutoCaptureAdapterFromModule,
+  parseGuardStateChangeEvent,
   pendingNativeDetectionToEvent,
+  subscribeGuardStateChanged,
   subscribeLiveNativeDetections,
   subscribeNativeDetectionQueued,
   supportsLiveDetectionEvents,
+  type GuardStateChangeEvent,
   type NativeAutoCaptureModule,
 } from './NativeAutoCaptureAdapter';
+import {
+  EXCLUDED_AUTO_CAPTURE_PACKAGES,
+  EXCLUDED_AUTO_CAPTURE_PACKAGE_PREFIXES,
+} from './AutoCaptureSource';
 import { isIncomeOverlayCandidate } from '../components/ui/autoCaptureConfirmIncome';
 import type { PendingNativeDetection } from './contracts';
 
@@ -22,7 +29,7 @@ vi.mock('expo-modules-core', () => ({
 
 const NOW = 1_796_257_880_000;
 
-function createMockNativeModule(options: { phase19?: boolean } = {}) {
+function createMockNativeModule(options: { phase19?: boolean; phase20?: boolean } = {}) {
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const addListener = vi.fn((eventName: string, listener: (payload: unknown) => void): EventSubscription => {
     const bucket = listeners.get(eventName) ?? new Set();
@@ -57,7 +64,8 @@ function createMockNativeModule(options: { phase19?: boolean } = {}) {
     consumePendingAlertAction: vi.fn(async () => null),
     consumePendingNativeDetections: vi.fn(async () => null),
     openAutostartSettings,
-    ...(options.phase19 ? { supportsCrossProcessLiveEvents: () => true } : {}),
+    ...(options.phase19 || options.phase20 ? { supportsCrossProcessLiveEvents: () => true } : {}),
+    ...(options.phase20 ? { supportsGuardStateEvents: () => true } : {}),
   };
 
   const emit = (eventName: string, payload: unknown) => {
@@ -262,5 +270,116 @@ describe('Phase 19 structural and survival regression pins', () => {
     const fileStoreKt = readFileSync(resolve(ktDir, 'AutoCaptureFileStore.kt'), 'utf8');
     expect(fileStoreKt).toContain('channel.lock()');
     expect(fileStoreKt).toContain('SHA-256');
+  });
+});
+
+describe('Phase 20 M1/M3 guard state IPC and TS-Kotlin precision parity', () => {
+  it('delivers valid onGuardStateChanged events on Phase 20 builds and degrades honestly elsewhere', () => {
+    expect(parseGuardStateChangeEvent({ connected: true, running: false })).toEqual({
+      connected: true,
+      running: false,
+    });
+    expect(parseGuardStateChangeEvent({ connected: 'yes', running: true })).toBeNull();
+    expect(parseGuardStateChangeEvent(null)).toBeNull();
+
+    const { nativeModule, emit } = createMockNativeModule({ phase20: true });
+    const adapter = createNativeAutoCaptureAdapterFromModule(nativeModule, 'android');
+    const updates: GuardStateChangeEvent[] = [];
+    const unsubscribe = subscribeGuardStateChanged(adapter, update => updates.push(update));
+
+    emit('onGuardStateChanged', { connected: true, running: true });
+    emit('onGuardStateChanged', { connected: 'bad' });
+    emit('onGuardStateChanged', { connected: false, running: false });
+    expect(updates).toEqual([
+      { connected: true, running: true },
+      { connected: false, running: false },
+    ]);
+
+    unsubscribe();
+    emit('onGuardStateChanged', { connected: true, running: true });
+    expect(updates).toHaveLength(2);
+
+    const legacy = createNativeAutoCaptureAdapterFromModule(createMockNativeModule({ phase19: true }).nativeModule, 'android');
+    const ios = createNativeAutoCaptureAdapterFromModule(null, 'ios');
+    const expoGo = createNativeAutoCaptureAdapterFromModule(null, 'android');
+    for (const fallback of [legacy, ios, expoGo]) {
+      const fn = subscribeGuardStateChanged(fallback, () => undefined);
+      expect(fn).toBeTypeOf('function');
+      expect(() => fn()).not.toThrow();
+    }
+  });
+
+  it('keeps Kotlin excluded packages and prefixes 100% identical to AutoCaptureSource.ts', () => {
+    const ktDir = resolve(__dirname, '../modules/expo-auto-capture/android/src/main/java/expo/modules/autocapture');
+    const moduleKt = readFileSync(resolve(ktDir, 'AutoCaptureModule.kt'), 'utf8');
+
+    const pkgBlockMatch = moduleKt.match(/private val excludedPackages = setOf\(([\s\S]*?)\)/);
+    expect(pkgBlockMatch).not.toBeNull();
+    const ktPackages = Array.from(pkgBlockMatch![1].matchAll(/"([^"]+)"/g), m => m[1]);
+    expect(new Set(ktPackages)).toEqual(EXCLUDED_AUTO_CAPTURE_PACKAGES);
+    expect(ktPackages).toHaveLength(EXCLUDED_AUTO_CAPTURE_PACKAGES.size);
+
+    const prefixBlockMatch = moduleKt.match(/private val excludedPackagePrefixes = listOf\(([\s\S]*?)\)/);
+    expect(prefixBlockMatch).not.toBeNull();
+    const ktPrefixes = Array.from(prefixBlockMatch![1].matchAll(/"([^"]+)"/g), m => m[1]);
+    expect(ktPrefixes).toEqual([...EXCLUDED_AUTO_CAPTURE_PACKAGE_PREFIXES]);
+
+    expect(moduleKt).toContain('"com.android.mms"');
+    expect(moduleKt).toContain('"com.google.android.apps.messaging"');
+    expect(moduleKt).toContain('"com.samsung.android.messaging"');
+  });
+
+  it('pins Kotlin case-sensitive bare-N, CATEGORY_MESSAGE, 15-min dedup, try/finally rebind, and S-22 live refresh', () => {
+    const ktDir = resolve(__dirname, '../modules/expo-auto-capture/android/src/main/java/expo/modules/autocapture');
+    const moduleKt = readFileSync(resolve(ktDir, 'AutoCaptureModule.kt'), 'utf8');
+    const parserKt = readFileSync(resolve(ktDir, 'AutoCaptureNativeParser.kt'), 'utf8');
+    const listenerKt = readFileSync(resolve(ktDir, 'AutoCaptureNotificationListenerService.kt'), 'utf8');
+    const fileStoreKt = readFileSync(resolve(ktDir, 'AutoCaptureFileStore.kt'), 'utf8');
+    const ipcKt = readFileSync(resolve(ktDir, 'AutoCaptureIpc.kt'), 'utf8');
+    const guardKt = readFileSync(resolve(ktDir, 'AutoCaptureGuardService.kt'), 'utf8');
+    const settingsScreen = readFileSync(resolve(__dirname, '../app/auto-capture-settings.tsx'), 'utf8');
+
+    // Bare-N case sensitivity and non-currency unit guards in Kotlin parser
+    expect(parserKt).toContain('private const val BARE_N_PREFIX = """(?<![A-Za-z])N(?=\\s*\\d)"""');
+    expect(parserKt).toContain('NON_CURRENCY_UNIT_AFTER_PATTERN');
+    expect(parserKt).toContain('NON_BANK_SMS_SENDER_PATTERN');
+    expect(parserKt).toContain('DATA_USAGE_ALERT_PATTERN');
+    expect(parserKt).toContain('STRUCTURED_BANK_ALERT_PATTERN');
+    expect(parserKt).toContain('opt[\\s-]+out');
+    expect(parserKt).toContain('if (!isRegistry && !hasStructuredBankAlertShape(combinedWithoutFooters)) return null');
+    expect(parserKt).not.toMatch(/BARE_N_AMOUNT_PATTERN[\s\S]{0,120}IGNORE_CASE/);
+
+    // CATEGORY_MESSAGE, excluded-package short-circuit, and clean AMOUNT_LIKE_PATTERN
+    expect(listenerKt).toContain('AutoCaptureModule.isExcludedPackage(packageName)');
+    expect(listenerKt).toContain('Notification.CATEGORY_MESSAGE');
+    expect(listenerKt).toContain('AutoCaptureModule.isSmsPackage(packageName)');
+    expect(listenerKt).toContain('AutoCaptureFileStore.buildCrossChannelFingerprint');
+    expect(listenerKt).toContain('AutoCaptureFileStore.markFingerprintIfNew');
+    const amountLikeMatch = listenerKt.match(/AMOUNT_LIKE_PATTERN = Regex\(([\s\S]*?)\)/);
+    expect(amountLikeMatch).not.toBeNull();
+    expect(amountLikeMatch![1]).not.toContain('N(?=');
+
+    // 15-minute SHA-256 fingerprint buffer & 60s rebind cooldown state
+    expect(fileStoreKt).toContain('val lastForceRebindAtMs: Long = 0L');
+    expect(fileStoreKt).toContain('MAX_FINGERPRINTS = 100');
+    expect(fileStoreKt).toContain('CROSS_CHANNEL_DEDUP_WINDOW_MS = 15L * 60L * 1000L');
+    expect(fileStoreKt).toContain('fun tryClaimForceRebind');
+    expect(fileStoreKt).toContain('fun markFingerprintIfNew');
+
+    // Throttled PackageManager component toggle in try/finally + requestRebind + onGuardStateChanged
+    expect(moduleKt).toContain('FORCE_REBIND_COOLDOWN_MS = 60_000L');
+    expect(moduleKt).toContain('PackageManager.COMPONENT_ENABLED_STATE_DISABLED');
+    expect(moduleKt).toContain('PackageManager.COMPONENT_ENABLED_STATE_ENABLED');
+    expect(moduleKt).toContain('PackageManager.DONT_KILL_APP');
+    expect(moduleKt).toContain('} finally {');
+    expect(moduleKt).toContain('NotificationListenerService.requestRebind(component)');
+    expect(moduleKt).toContain('"onGuardStateChanged"');
+    expect(ipcKt).toContain('ACTION_GUARD_STATE_CHANGED');
+    expect(guardKt).toContain('sendGuardStateChangedBroadcast');
+    expect(listenerKt).toContain('sendGuardStateChangedBroadcast');
+
+    // S-22 live refresh + single 1500ms follow-up
+    expect(settingsScreen).toContain('subscribeGuardStateChanged');
+    expect(settingsScreen).toContain('REBIND_FOLLOW_UP_DELAY_MS = 1500');
   });
 });

@@ -8,10 +8,11 @@ import java.util.Locale
 import java.util.UUID
 
 // Native transaction sanitizer and parser mirroring app/data/AutoCaptureSource.ts
-// (Phase 16 D1 + Phase 19 D1) so notifications captured inside :autocapture
-// redact sensitive tokens in memory, reject non-transaction promos, and parse
-// Nigerian bank SMS and OPay alerts deterministically without ever storing or
-// logging raw notification text.
+// (Phase 16 D1 + Phase 19 D1 + Phase 20 D1) so notifications captured inside
+// :autocapture redact sensitive tokens in memory, reject excluded packages,
+// telecom/data-usage alerts, and non-transaction promos, and parse Nigerian
+// bank SMS and OPay alerts deterministically without ever storing or logging
+// raw notification text.
 object AutoCaptureNativeParser {
   const val MAX_NOTIFICATION_TEXT = 1200
   private const val MAX_FALLBACK_TITLE_LENGTH = 60
@@ -43,13 +44,35 @@ object AutoCaptureNativeParser {
     AMBIGUOUS,
   }
 
+  private data class AmountMatch(val index: Int, val token: String)
+
+  private val NON_BANK_SMS_SENDER_PATTERN = Regex(
+    """^(?:mtnn?|mtn[\s_-]+(?:ng|nigeria)|airtel(?:[\s_-]*(?:eodn|cyber|ng|nigeria|promo|bonus))?|glo(?:[\s_-]*(?:ng|world|promo))?|9mobile|opay[\s_-]*bonus)$""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val NON_BANK_SMS_BODY_PREFIX_PATTERN = Regex(
+    """^(?:mtnn|airtel[\s_-]*(?:eodn|cyber)|opay[\s_-]*bonus)\s*:""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val DATA_USAGE_ALERT_PATTERN = Regex(
+    """\b(?:data\s+usage|data\s+balance\b|remaining\s+data(?:\s+balance)?|(?:\d+(?:\.\d+)?\s*)?(?:kb|mb|gb|tb)(?:/(?:kb|mb|gb|tb))?\s+(?:data\s+)?(?:used|usage|remaining|left|consumed|exhausted|balance)\b|(?:used|consumed|exhausted|spent)\s+\d+(?:\.\d+)?\s*(?:kb|mb|gb|tb)\b)""",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private val STRUCTURED_BANK_ALERT_PATTERN = Regex(
+    """\b(?:amt|amount|des|desc(?:ription)?|narration|remarks?|bal(?:ance)?|av(?:ai)?l\.?\s*bal(?:ance)?|available\s+bal(?:ance)?)\s*:|\btxn\s*:\s*(?:dr|cr)\b|\b(?:debit|credit)\s+alert\b|\bincoming\s+transfer\b|\b(?:transfer|payment)\s+successful\b|\bwithdrawal\b|\binterest\s+earned\b""",
+    RegexOption.IGNORE_CASE,
+  )
+
   private val SHAPED_KEYWORD_PATTERN = Regex(
     """\b(debit|credit|spend|spent|pay|receiv|sent|transfer|withdraw|deposit|transact|balance|interest\s+earned)\w*""",
     RegexOption.IGNORE_CASE,
   )
 
   private val PROMO_SIGNAL_PATTERN = Regex(
-    """\b(?:loan\s+limit|credit\s+limit|borrow\s+up\s+to|instant\s+loan|loan\s+offer|pre-?approved\s+loan|eligible\s+for|cashback|black\s+friday|flash\s+(?:sale|promo|deal)|limited[\s-]+time\s+(?:offer|deal|promo)|special\s+(?:offer|deal|promo)|promo(?:tion)?|invite\s+(?:your\s+)?friends?|refer\s+(?:a\s+)?friend|referral\s+bonus|daily\s+quota|bonus\s+quota|quota\s+(?:remaining|left|alert)|target\s+savings|activate\s+sms\s+alerts?|subscribe\s+(?:for|to)\s+sms\s+alerts?|enable\s+sms\s+(?:alerts?|notifications?)|turn\s+on\s+sms\s+alerts?|sms\s+alert\s+service|opt[\s-]+in\s+(?:for|to)\s+sms|win\s+up\s+to|get\s+up\s+to|enjoy\s+up\s+to|earn\s+up\s+to|apply\s+now|claim\s+(?:your\s+)?(?:bonus|reward|quota|offer)|off\s+your\s+next|bonus\s+on\s+your\s+next|discount\s+of)\b""",
+    """\b(?:loan\s+limit|credit\s+limit|borrow\s+up\s+to|instant\s+loan|loan\s+offer|pre-?approved\s+loan|eligible\s+for|cashback|black\s+friday|flash\s+(?:sale|promo|deal)|limited[\s-]+time\s+(?:offer|deal|promo)|special\s+(?:offer|deal|promo)|promo(?:tion)?|invite\s+(?:your\s+)?friends?|refer\s+(?:a\s+)?friend|referral\s+bonus|daily\s+quota|bonus\s+quota|quota\s+(?:remaining|left|alert)|target\s+savings|activate\s+sms\s+alerts?|subscribe\s+(?:for|to)\s+sms\s+alerts?|enable\s+sms\s+(?:alerts?|notifications?)|turn\s+on\s+sms\s+alerts?|sms\s+alert\s+service|opt[\s-]+in\s+(?:for|to)\s+sms|opt[\s-]+out|win\s+up\s+to|get\s+up\s+to|enjoy\s+up\s+to|earn\s+up\s+to|apply\s+now|claim\s+(?:your\s+)?(?:bonus|reward|quota|offer)|off\s+your\s+next|bonus\s+on\s+your\s+next|discount\s+of)\b""",
     RegexOption.IGNORE_CASE,
   )
 
@@ -60,19 +83,33 @@ object AutoCaptureNativeParser {
 
   private const val AMOUNT_CORE =
     """\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?|\d+,\d{1,2}"""
-  private const val AMOUNT_PREFIX = """(?:[$€£₦]|USD|EUR|GBP|NGN|N(?=\s*\d))"""
-  private const val AMOUNT_SUFFIX = """(?:[$€£₦]|USD|EUR|GBP|NGN)"""
+  private const val CURRENCY_PREFIX =
+    """(?:[$€£₦]|(?<![A-Za-z])(?:USD|EUR|GBP|NGN)(?![A-Za-z]))"""
+  private const val CURRENCY_SUFFIX =
+    """(?:[$€£₦]|(?<![A-Za-z])(?:USD|EUR|GBP|NGN)(?![A-Za-z]))"""
+  private const val BARE_N_PREFIX = """(?<![A-Za-z])N(?=\s*\d)"""
+  private const val AMOUNT_END_GUARD = """(?!\d|[.,]\d)"""
 
   private val PREFIX_AMOUNT_PATTERN = Regex(
-    "$AMOUNT_PREFIX\\s*($AMOUNT_CORE)",
+    """$CURRENCY_PREFIX\s*($AMOUNT_CORE)$AMOUNT_END_GUARD""",
     RegexOption.IGNORE_CASE,
   )
+  private val BARE_N_AMOUNT_PATTERN = Regex(
+    """$BARE_N_PREFIX\s*($AMOUNT_CORE)$AMOUNT_END_GUARD""",
+  )
   private val SUFFIX_AMOUNT_PATTERN = Regex(
-    "($AMOUNT_CORE)\\s*$AMOUNT_SUFFIX",
+    """(?<!\d)(?<!\d[.,])($AMOUNT_CORE)$AMOUNT_END_GUARD\s*$CURRENCY_SUFFIX""",
     RegexOption.IGNORE_CASE,
   )
   private val EXPLICIT_AMT_FIELD_PATTERN = Regex(
-    """\b(?:amt|amount)\s*:\s*(?:$AMOUNT_PREFIX\s*)?($AMOUNT_CORE)""",
+    """\b(?:amt|amount)\s*:\s*(?:$CURRENCY_PREFIX\s*)?($AMOUNT_CORE)$AMOUNT_END_GUARD""",
+    RegexOption.IGNORE_CASE,
+  )
+  private val EXPLICIT_AMT_BARE_N_PATTERN = Regex(
+    """\b(?:[Aa][Mm][Tt]|[Aa][Mm][Oo][Uu][Nn][Tt])\s*:\s*$BARE_N_PREFIX\s*($AMOUNT_CORE)$AMOUNT_END_GUARD""",
+  )
+  private val NON_CURRENCY_UNIT_AFTER_PATTERN = Regex(
+    """^(?:\s*(?:(?:MB|GB|KB|TB|mins?|hrs?|hours?|days?|weeks?|months?|years?|km|kg)(?![A-Za-z])|%)|(?:st|nd|rd|th)(?![A-Za-z]))""",
     RegexOption.IGNORE_CASE,
   )
   private val MERCHANT_PATTERN = Regex(
@@ -169,11 +206,10 @@ object AutoCaptureNativeParser {
   private val GROUPED_THOUSANDS_PATTERN = Regex("""^\d{1,3}(?:,\d{3})+$""")
   private val FOR_PREFIX_PATTERN = Regex("""^For\s+""", RegexOption.IGNORE_CASE)
 
-  private val EUR_PATTERN = Regex("""€|EUR""", RegexOption.IGNORE_CASE)
-  private val GBP_PATTERN = Regex("""£|GBP""", RegexOption.IGNORE_CASE)
-  private val NGN_PATTERN = Regex("""₦|NGN""", RegexOption.IGNORE_CASE)
-  private val BARE_N_PATTERN = Regex("""(?:^|\s)N(?=\s*\d)""")
-  private val USD_PATTERN = Regex("""\$|USD""", RegexOption.IGNORE_CASE)
+  private val EUR_PATTERN = Regex("""€|(?<![A-Za-z])EUR(?![A-Za-z])""", RegexOption.IGNORE_CASE)
+  private val GBP_PATTERN = Regex("""£|(?<![A-Za-z])GBP(?![A-Za-z])""", RegexOption.IGNORE_CASE)
+  private val NGN_PATTERN = Regex("""₦|(?<![A-Za-z])NGN(?![A-Za-z])""", RegexOption.IGNORE_CASE)
+  private val USD_PATTERN = Regex("""\$|(?<![A-Za-z])USD(?![A-Za-z])""", RegexOption.IGNORE_CASE)
 
   // Phase 19 redacting sanitizer matching sanitizeNativeNotification in
   // app/data/AutoCaptureSource.ts. Enforces the 1200-char boundary, strips
@@ -203,15 +239,22 @@ object AutoCaptureNativeParser {
     val rawText = (payload["text"] as? String)?.trim().orEmpty()
     val rawTitle = (payload["title"] as? String)?.trim().orEmpty()
     val receivedAt = (payload["receivedAt"] as? Number)?.toLong() ?: 0L
-    if (packageName.isEmpty() || rawText.isEmpty() || receivedAt <= 0L) return null
+    if (packageName.isEmpty() || AutoCaptureModule.isExcludedPackage(packageName) || rawText.isEmpty() || receivedAt <= 0L) {
+      return null
+    }
 
     val sanitized = sanitize(rawTitle, rawText) ?: return null
     val cleanTitle = sanitized.title.orEmpty()
     val cleanBody = sanitized.text
 
+    if (cleanTitle.isNotEmpty() && isNonBankSmsSender(cleanTitle)) return null
+    if (NON_BANK_SMS_BODY_PREFIX_PATTERN.containsMatchIn(cleanBody)) return null
+
     val combined = if (cleanTitle.isNotEmpty()) "$cleanTitle\n$cleanBody" else cleanBody
+    if (isDataUsageAlert(combined)) return null
     if (isNonTransactionPromo(combined)) return null
-    if (!AutoCaptureModule.isSupportedPackage(packageName) && !SHAPED_KEYWORD_PATTERN.containsMatchIn(combined)) {
+    val isRegistry = AutoCaptureModule.isSupportedPackage(packageName)
+    if (!isRegistry && !SHAPED_KEYWORD_PATTERN.containsMatchIn(combined)) {
       return null
     }
 
@@ -240,7 +283,14 @@ object AutoCaptureNativeParser {
     if (direction == Direction.CREDIT) {
       val resolvedSender = extractSentYouSender(bodyWithoutFooters, combinedWithoutFooters)
         ?: extractIncomeSourceName(desValue, resolveDesMerchant(desValue, stripped))
-        ?: resolveSafeFallbackName(cleanTitle, displayName, direction, hasFooterOnlyDes)
+        ?: resolveSafeFallbackName(
+          cleanTitle = cleanTitle,
+          displayName = displayName,
+          direction = direction,
+          hasFooterOnlyDes = hasFooterOnlyDes,
+          isRegistry = isRegistry,
+          combinedWithoutFooters = combinedWithoutFooters,
+        )
         ?: return null
       kind = "income"
       merchant = resolvedSender
@@ -249,7 +299,14 @@ object AutoCaptureNativeParser {
       note = "Detected from $displayName"
     } else {
       val resolvedMerchant = resolveDesMerchant(desValue, stripped)
-        ?: resolveSafeFallbackName(cleanTitle, displayName, direction, hasFooterOnlyDes)
+        ?: resolveSafeFallbackName(
+          cleanTitle = cleanTitle,
+          displayName = displayName,
+          direction = direction,
+          hasFooterOnlyDes = hasFooterOnlyDes,
+          isRegistry = isRegistry,
+          combinedWithoutFooters = combinedWithoutFooters,
+        )
         ?: return null
       kind = "expense"
       merchant = resolvedMerchant
@@ -356,11 +413,23 @@ object AutoCaptureNativeParser {
 
   private fun isFooterText(value: String): Boolean = FOOTER_TEST_PATTERN.containsMatchIn(value)
 
+  private fun isNonBankSmsSender(title: String): Boolean {
+    return NON_BANK_SMS_SENDER_PATTERN.matches(title.trim())
+  }
+
+  private fun isDataUsageAlert(text: String): Boolean {
+    return DATA_USAGE_ALERT_PATTERN.containsMatchIn(text)
+  }
+
+  private fun hasStructuredBankAlertShape(text: String): Boolean {
+    return STRUCTURED_BANK_ALERT_PATTERN.containsMatchIn(text)
+  }
+
   private fun isUsableEntityName(value: String): Boolean {
     val clean = value.trim()
     if (clean.isEmpty() || isFooterText(clean)) return false
     if (SELF_ACCOUNT_PHRASE_PATTERN.containsMatchIn(clean)) return false
-    if (PREFIX_AMOUNT_PATTERN.containsMatchIn(clean) || SUFFIX_AMOUNT_PATTERN.containsMatchIn(clean)) return false
+    if (hasCurrencyAmount(clean)) return false
     return ASCII_LETTER_PATTERN.containsMatchIn(clean)
   }
 
@@ -389,10 +458,48 @@ object AutoCaptureNativeParser {
       .trim()
   }
 
+  private fun findAmountMatch(
+    text: String,
+    pattern: Regex,
+    rejectTrailingUnit: Boolean,
+  ): AmountMatch? {
+    for (match in pattern.findAll(text)) {
+      val token = match.groupValues.getOrNull(1)
+      if (token.isNullOrEmpty()) continue
+      if (rejectTrailingUnit) {
+        val matchEnd = match.range.last + 1
+        if (NON_CURRENCY_UNIT_AFTER_PATTERN.containsMatchIn(text.substring(matchEnd))) continue
+      }
+      return AmountMatch(match.range.first, token)
+    }
+    return null
+  }
+
+  private fun pickEarliestAmount(
+    text: String,
+    patterns: List<Regex>,
+    rejectTrailingUnit: Boolean,
+  ): String? {
+    var best: AmountMatch? = null
+    for (pattern in patterns) {
+      val found = findAmountMatch(text, pattern, rejectTrailingUnit)
+      if (found != null && (best == null || found.index < best.index)) {
+        best = found
+      }
+    }
+    return best?.token
+  }
+
+  fun hasCurrencyAmount(text: String): Boolean {
+    return findAmountMatch(text, PREFIX_AMOUNT_PATTERN, true) != null ||
+      findAmountMatch(text, BARE_N_AMOUNT_PATTERN, true) != null ||
+      findAmountMatch(text, SUFFIX_AMOUNT_PATTERN, false) != null
+  }
+
   private fun extractAmountToken(stripped: String): String? {
-    return EXPLICIT_AMT_FIELD_PATTERN.find(stripped)?.groupValues?.getOrNull(1)
-      ?: PREFIX_AMOUNT_PATTERN.find(stripped)?.groupValues?.getOrNull(1)
-      ?: SUFFIX_AMOUNT_PATTERN.find(stripped)?.groupValues?.getOrNull(1)
+    return pickEarliestAmount(stripped, listOf(EXPLICIT_AMT_FIELD_PATTERN, EXPLICIT_AMT_BARE_N_PATTERN), true)
+      ?: pickEarliestAmount(stripped, listOf(PREFIX_AMOUNT_PATTERN, BARE_N_AMOUNT_PATTERN), true)
+      ?: findAmountMatch(stripped, SUFFIX_AMOUNT_PATTERN, false)?.token
   }
 
   private fun resolveDesMerchant(desValue: String?, strippedText: String): String? {
@@ -441,7 +548,7 @@ object AutoCaptureNativeParser {
     if (clean.isEmpty()) return true
     if (clean.length > MAX_FALLBACK_TITLE_LENGTH) return true
     if (GENERIC_NOTIFICATION_TITLE_PATTERN.matches(clean)) return true
-    return PREFIX_AMOUNT_PATTERN.containsMatchIn(clean) || SUFFIX_AMOUNT_PATTERN.containsMatchIn(clean)
+    return hasCurrencyAmount(clean)
   }
 
   private fun resolveSafeFallbackName(
@@ -449,8 +556,11 @@ object AutoCaptureNativeParser {
     displayName: String,
     direction: Direction,
     hasFooterOnlyDes: Boolean,
+    isRegistry: Boolean,
+    combinedWithoutFooters: String,
   ): String? {
     if (hasFooterOnlyDes || direction == Direction.AMBIGUOUS) return null
+    if (!isRegistry && !hasStructuredBankAlertShape(combinedWithoutFooters)) return null
     if (cleanTitle.isNotEmpty() && !isGenericNotificationTitle(cleanTitle) && isUsableEntityName(cleanTitle)) {
       return cleanTitle
     }
@@ -473,7 +583,7 @@ object AutoCaptureNativeParser {
   private fun inferExplicitCurrency(text: String): String? = when {
     EUR_PATTERN.containsMatchIn(text) -> "EUR"
     GBP_PATTERN.containsMatchIn(text) -> "GBP"
-    NGN_PATTERN.containsMatchIn(text) || BARE_N_PATTERN.containsMatchIn(text) -> "NGN"
+    NGN_PATTERN.containsMatchIn(text) || findAmountMatch(text, BARE_N_AMOUNT_PATTERN, true) != null -> "NGN"
     USD_PATTERN.containsMatchIn(text) -> "USD"
     else -> null
   }

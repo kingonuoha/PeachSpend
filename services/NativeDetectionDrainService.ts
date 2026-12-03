@@ -1,3 +1,4 @@
+import { QUEUE_DEDUP_WINDOW_MS } from '../data/AutoCaptureHost';
 import { AUTO_CAPTURE_INCOME_CATEGORY } from '../data/AutoCaptureSource';
 import type {
   CaptureCandidate,
@@ -5,10 +6,12 @@ import type {
   PendingAlertAction,
   PendingNativeDetection,
 } from '../data/contracts';
-import type {
-  DetectionDraft,
-  DetectionDraftInput,
-  IncomeDetectionDraftInput,
+import {
+  incomeSourceNameOf,
+  normalizeDraftKind,
+  type DetectionDraft,
+  type DetectionDraftInput,
+  type IncomeDetectionDraftInput,
 } from '../data/DetectionDrafts';
 import { buildIncomeInboxRow } from '../components/ui/autoCaptureConfirmIncome';
 import { formatCurrency } from '../utils/currency';
@@ -23,9 +26,28 @@ import { logger } from '../utils/logger';
 
 const MAX_DRAIN_PER_PASS = 50;
 
+function normalizeDrainMerchant(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isDuplicatePendingDraft(existing: DetectionDraft, detection: PendingNativeDetection): boolean {
+  if (existing.status !== 'pending') return false;
+  const existingKind = normalizeDraftKind(existing);
+  if (existingKind !== detection.kind) return false;
+  if (existing.currency.trim().toUpperCase() !== detection.currency.trim().toUpperCase()) return false;
+  if (Math.abs(existing.amount - detection.amount) > 0.005) return false;
+  const existingName = existingKind === 'income' ? incomeSourceNameOf(existing) : existing.merchant;
+  const incomingName = detection.kind === 'income'
+    ? (detection.sourceName?.trim() || detection.merchant)
+    : detection.merchant;
+  if (normalizeDrainMerchant(existingName) !== normalizeDrainMerchant(incomingName)) return false;
+  return Math.abs(detection.receivedAt - existing.detectedAt) <= QUEUE_DEDUP_WINDOW_MS;
+}
+
 export interface NativeDetectionDrainDeps {
   consumeNext: () => Promise<PendingNativeDetection | null>;
   getDraft: (id: string) => Promise<DetectionDraft | null>;
+  listPendingDrafts?: () => Promise<DetectionDraft[]>;
   createExpenseDraft: (input: DetectionDraftInput) => Promise<DetectionDraft>;
   createIncomeDraft: (input: IncomeDetectionDraftInput) => Promise<DetectionDraft>;
   linkDraftRow: (draftId: string, notificationId: string) => Promise<DetectionDraft | null>;
@@ -34,6 +56,7 @@ export interface NativeDetectionDrainDeps {
 
 export async function drainNativeDetectionsWithDeps(deps: NativeDetectionDrainDeps): Promise<number> {
   let drained = 0;
+  const pendingDrafts: DetectionDraft[] = deps.listPendingDrafts ? [...(await deps.listPendingDrafts())] : [];
   for (let guard = 0; guard < MAX_DRAIN_PER_PASS; guard += 1) {
     const detection = await deps.consumeNext();
     if (!detection) break;
@@ -67,6 +90,13 @@ export async function drainNativeDetectionsWithDeps(deps: NativeDetectionDrainDe
       continue;
     }
 
+    // Phase 20 M3 cross-path dedup: skip inserting a duplicate pending draft
+    // or inbox row when an equivalent pending draft already arrived within
+    // QUEUE_DEDUP_WINDOW_MS (15 minutes).
+    if (pendingDrafts.some(pending => isDuplicatePendingDraft(pending, detection))) {
+      continue;
+    }
+
     if (detection.kind === 'income') {
       const sourceName = detection.sourceName?.trim() || detection.merchant;
       const note = detection.note || `Detected from ${sourceLabel}`;
@@ -86,6 +116,7 @@ export async function drainNativeDetectionsWithDeps(deps: NativeDetectionDrainDe
         await deps.insertInboxRow(row);
         await deps.linkDraftRow(draft.id, row.id);
       }
+      pendingDrafts.push(draft);
       drained += 1;
       continue;
     }
@@ -116,6 +147,7 @@ export async function drainNativeDetectionsWithDeps(deps: NativeDetectionDrainDe
       await deps.insertInboxRow(row);
       await deps.linkDraftRow(draft.id, row.id);
     }
+    pendingDrafts.push(draft);
     drained += 1;
   }
   return drained;
@@ -160,6 +192,7 @@ export function drainNativeDetections(adapter: NativeAutoCaptureSourceAdapter): 
       return await drainNativeDetectionsWithDeps({
         consumeNext: consume,
         getDraft: id => draftStore.getDetectionDraft(id),
+        listPendingDrafts: () => draftStore.listPendingDrafts(),
         createExpenseDraft: input => draftStore.createDetectionDraft(input),
         createIncomeDraft: input => draftStore.createIncomeDetectionDraft(input),
         linkDraftRow: (draftId, notificationId) => draftStore.setDetectionDraftNotificationId(draftId, notificationId),

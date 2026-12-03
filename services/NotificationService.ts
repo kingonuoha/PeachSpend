@@ -1,6 +1,11 @@
 import { Platform } from 'react-native';
 import { databaseService } from './DatabaseService';
-import { buildExpenseNotificationBody, resolveAmountVisibility } from './notificationContent';
+import {
+  buildConfirmationNotificationTitle,
+  buildExpenseNotificationBody,
+  resolveAmountVisibility,
+  type ConfirmationNotificationKind,
+} from './notificationContent';
 import { logger } from '../utils/logger';
 import { canUseNativeRuntime, isExpoGoRuntime } from '../utils/runtimeEnvironment';
 
@@ -65,7 +70,12 @@ async function resolveNotificationsModule(): Promise<typeof import('expo-notific
 }
 
 class NotificationService {
-  private notificationQueue: { merchant: string; amount: string; transactionId?: string }[] = [];
+  private notificationQueue: {
+    merchant: string;
+    amount: string;
+    transactionId?: string;
+    kind: ConfirmationNotificationKind;
+  }[] = [];
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly BATCH_WINDOW = 3000;
   private readonly GROUP_ID = 'expense-group';
@@ -133,7 +143,13 @@ class NotificationService {
 
   scheduleExpenseNotification(merchant: string, amount: string, transactionId?: string): void {
     if (!canUseNativeRuntime('expo-notifications')) return;
-    this.notificationQueue.push({ merchant, amount, transactionId });
+    this.notificationQueue.push({ merchant, amount, transactionId, kind: 'expense' });
+    this.scheduleBatch();
+  }
+
+  scheduleIncomeNotification(sourceName: string, amount: string, transactionId?: string): void {
+    if (!canUseNativeRuntime('expo-notifications')) return;
+    this.notificationQueue.push({ merchant: sourceName, amount, transactionId, kind: 'income' });
     this.scheduleBatch();
   }
 
@@ -165,8 +181,9 @@ class NotificationService {
 
     try {
       const amountsVisible = await this.areAmountsVisible();
-      const title = batch.length === 1 ? 'Expense Recorded' : `${batch.length} Expenses Recorded`;
+      const title = buildConfirmationNotificationTitle(batch);
       const body = buildExpenseNotificationBody(batch, amountsVisible);
+      const recordType = batch.every(item => item.kind === 'expense') ? 'expense' : 'transaction';
 
       // Persist to database
       try {
@@ -174,7 +191,7 @@ class NotificationService {
           id: `notif_${Date.now()}_${Math.random().toString(36).substring(7)}`,
           title,
           body,
-          type: 'expense',
+          type: recordType,
           data: JSON.stringify({ count: batch.length, transactionId: batch[0]?.transactionId ?? null }),
         });
       } catch {

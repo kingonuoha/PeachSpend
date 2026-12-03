@@ -12,6 +12,7 @@ object AutoCaptureIpc {
   const val ACTION_ALERT_ACTION = "expo.modules.autocapture.internal.ACTION_ALERT_ACTION"
   const val ACTION_DETECTION_QUEUED = "expo.modules.autocapture.internal.ACTION_DETECTION_QUEUED"
   const val ACTION_SCAN_ACTIVE = "expo.modules.autocapture.internal.ACTION_SCAN_ACTIVE"
+  const val ACTION_GUARD_STATE_CHANGED = "expo.modules.autocapture.internal.ACTION_GUARD_STATE_CHANGED"
 
   private const val EXTRA_DRAFT_ID = "draftId"
   private const val EXTRA_SOURCE_ID = "sourceId"
@@ -30,6 +31,8 @@ object AutoCaptureIpc {
   private const val EXTRA_AMOUNT_TEXT = "amountText"
   private const val EXTRA_TIME_TEXT = "timeText"
   private const val EXTRA_ACTION = "action"
+  private const val EXTRA_CONNECTED = "connected"
+  private const val EXTRA_RUNNING = "running"
 
   fun sendLiveDetectionBroadcast(context: Context, parsed: AutoCaptureNativeParser.ParsedDetection) {
     try {
@@ -181,5 +184,25 @@ object AutoCaptureIpc {
     } catch (_: Exception) {
       return
     }
+  }
+
+  fun sendGuardStateChangedBroadcast(context: Context, connected: Boolean, running: Boolean) {
+    try {
+      val intent = Intent(ACTION_GUARD_STATE_CHANGED).apply {
+        setPackage(context.packageName)
+        putExtra(EXTRA_CONNECTED, connected)
+        putExtra(EXTRA_RUNNING, running)
+      }
+      context.sendBroadcast(intent)
+    } catch (_: Exception) {
+      return
+    }
+  }
+
+  fun parseGuardStateChangedIntent(intent: Intent): Map<String, Boolean> {
+    return mapOf(
+      "connected" to intent.getBooleanExtra(EXTRA_CONNECTED, false),
+      "running" to intent.getBooleanExtra(EXTRA_RUNNING, false),
+    )
   }
 }

@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.util.Locale
 
 class AutoCaptureModule : Module() {
   private var registeredContext: Context? = null
@@ -21,9 +22,13 @@ class AutoCaptureModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("ExpoAutoCapture")
-    Events("onNotification", "onLiveDetection", "onAlertAction", "onDetectionQueued")
+    Events("onNotification", "onLiveDetection", "onAlertAction", "onDetectionQueued", "onGuardStateChanged")
 
     Function("supportsCrossProcessLiveEvents") {
+      true
+    }
+
+    Function("supportsGuardStateEvents") {
       true
     }
 
@@ -191,6 +196,7 @@ class AutoCaptureModule : Module() {
       addAction(AutoCaptureIpc.ACTION_LIVE_DETECTION)
       addAction(AutoCaptureIpc.ACTION_ALERT_ACTION)
       addAction(AutoCaptureIpc.ACTION_DETECTION_QUEUED)
+      addAction(AutoCaptureIpc.ACTION_GUARD_STATE_CHANGED)
     }
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -222,6 +228,15 @@ class AutoCaptureModule : Module() {
   }
 
   private fun handleInternalBroadcast(context: Context, intent: Intent) {
+    if (intent.action == AutoCaptureIpc.ACTION_GUARD_STATE_CHANGED) {
+      val payload = AutoCaptureIpc.parseGuardStateChangedIntent(intent)
+      try {
+        sendEvent("onGuardStateChanged", payload)
+      } catch (_: Exception) {
+        return
+      }
+      return
+    }
     if (!AutoCaptureFileStore.isCaptureEnabled(context)) return
     when (intent.action) {
       AutoCaptureIpc.ACTION_LIVE_DETECTION -> {
@@ -279,6 +294,69 @@ class AutoCaptureModule : Module() {
 
   companion object {
     private const val AUTOCAPTURE_PROCESS_SUFFIX = ":autocapture"
+    private const val FORCE_REBIND_COOLDOWN_MS = 60_000L
+
+    // Phase 20 M1 non-financial package blocklist. Mirrors
+    // EXCLUDED_AUTO_CAPTURE_PACKAGES in app/data/AutoCaptureSource.ts exactly.
+    private val excludedPackages = setOf(
+      "com.whatsapp",
+      "com.whatsapp.w4b",
+      "org.telegram.messenger",
+      "org.telegram.messenger.web",
+      "com.facebook.orca",
+      "com.facebook.katana",
+      "com.facebook.lite",
+      "com.instagram.android",
+      "com.twitter.android",
+      "com.snapchat.android",
+      "com.discord",
+      "com.zhiliaoapp.musically",
+      "com.ss.android.ugc.trill",
+      "com.linkedin.android",
+      "com.reddit.frontpage",
+      "com.viber.voip",
+      "com.skype.raider",
+      "com.imo.android.imoim",
+      "com.imoapp.myimoapp",
+      "jp.naver.line.android",
+      "com.tencent.mm",
+      "com.Slack",
+      "com.microsoft.teams",
+      "us.zoom.videomeetings",
+      "com.android.chrome",
+      "com.brave.browser",
+      "org.mozilla.firefox",
+      "com.microsoft.emmx",
+      "com.opera.browser",
+      "com.mi.globalbrowser",
+      "com.spotify.music",
+      "com.google.android.youtube",
+      "com.google.android.apps.youtube.music",
+      "com.netflix.mediaclient",
+      "com.duolingo",
+      "com.transsion.healthifit",
+      "android",
+      "com.android.systemui",
+      "com.android.settings",
+      "com.android.vending",
+      "com.google.android.gms",
+      "com.google.android.googlequicksearchbox",
+      "com.google.android.apps.photos",
+      "com.google.android.dialer",
+      "com.android.incallui",
+      "ng.mtn.nextgen",
+      "com.airtel.africa.selfcare",
+    )
+    private val excludedPackagesLower = excludedPackages.map { it.lowercase(Locale.US) }.toSet()
+    private val excludedPackagePrefixes = listOf(
+      "com.xiaomi.",
+      "com.miui.",
+    )
+    private val smsPackages = setOf(
+      "com.android.mms",
+      "com.google.android.apps.messaging",
+      "com.samsung.android.messaging",
+    )
     private val supportedPackages = listOf(
       "com.google.android.apps.walletnfcrel",
       "com.chase.sig.android",
@@ -377,6 +455,17 @@ class AutoCaptureModule : Module() {
     @Volatile
     private var hasLiveDetectionObserver: Boolean = false
 
+    fun isExcludedPackage(packageName: String): Boolean {
+      val normalized = packageName.trim().lowercase(Locale.US)
+      if (normalized.isEmpty()) return false
+      if (excludedPackagesLower.contains(normalized)) return true
+      return excludedPackagePrefixes.any { normalized.startsWith(it) }
+    }
+
+    fun isSmsPackage(packageName: String): Boolean {
+      return smsPackages.contains(packageName.trim().lowercase(Locale.US))
+    }
+
     fun isSupportedPackage(packageName: String): Boolean = supportedPackages.contains(packageName)
     fun sourceId(packageName: String): String = sourceIds[packageName] ?: packageName
     fun registryDisplayName(packageName: String): String? = displayNames[packageName]
@@ -454,15 +543,49 @@ class AutoCaptureModule : Module() {
       return enabled.split(":").contains(component.flattenToString())
     }
 
+    // Phase 20 M1 throttled self-healing rebind. When enabled, granted, and
+    // disconnected, toggles the listener component DISABLED -> ENABLED with
+    // DONT_KILL_APP inside try/finally at most once per 60 seconds so Android
+    // ManagedServices re-binds after an OS kill or APK update without ever
+    // leaving the service disabled, then calls requestRebind().
     fun requestListenerRebind(context: Context?) {
-      if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-      if (!AutoCaptureFileStore.isCaptureEnabled(context) || !isListenerEnabled(context)) return
-      try {
-        NotificationListenerService.requestRebind(
-          ComponentName(context, AutoCaptureNotificationListenerService::class.java),
-        )
-      } catch (_: Exception) {
-        return
+      if (context == null) return
+      val appContext = context.applicationContext
+      val state = AutoCaptureFileStore.readState(appContext)
+      if (!state.captureEnabled || !isListenerEnabled(appContext)) return
+      val connected = isAutoCaptureProcessAlive(appContext) && state.listenerConnected
+      if (connected) return
+
+      val component = ComponentName(appContext, AutoCaptureNotificationListenerService::class.java)
+      if (AutoCaptureFileStore.tryClaimForceRebind(appContext, System.currentTimeMillis(), FORCE_REBIND_COOLDOWN_MS)) {
+        val pm = appContext.packageManager
+        try {
+          pm.setComponentEnabledSetting(
+            component,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.DONT_KILL_APP,
+          )
+        } catch (_: Exception) {
+          // Always re-enable in finally even if disable fails.
+        } finally {
+          try {
+            pm.setComponentEnabledSetting(
+              component,
+              PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+              PackageManager.DONT_KILL_APP,
+            )
+          } catch (_: Exception) {
+            // Best-effort restore so the service is never left disabled.
+          }
+        }
+      }
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        try {
+          NotificationListenerService.requestRebind(component)
+        } catch (_: Exception) {
+          return
+        }
       }
     }
 

@@ -361,7 +361,7 @@ export default function AutoCaptureConfirmHost() {
           // changes expense aggregates.
           onIncomeSaved: checkForNewAchievements,
           scheduleNotification: saved => {
-            if ('sourceName' in saved) notificationService.scheduleExpenseNotification(saved.sourceName, formatCurrency(saved.amount, saved.currency));
+            if ('sourceName' in saved) notificationService.scheduleIncomeNotification(saved.sourceName, formatCurrency(saved.amount, saved.currency));
           },
         });
         // Persist a corrected category per sender only when the user asked to

@@ -18,7 +18,12 @@ import android.os.IBinder
 class AutoCaptureGuardService : Service() {
   override fun onCreate() {
     super.onCreate()
-    AutoCaptureFileStore.setGuardRunning(applicationContext, true)
+    val state = AutoCaptureFileStore.setGuardRunning(applicationContext, true)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -31,14 +36,24 @@ class AutoCaptureGuardService : Service() {
   }
 
   override fun onTimeout(startId: Int, fgsType: Int) {
-    AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+    val state = AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
     stopSelf()
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onDestroy() {
-    AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+    val state = AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
     super.onDestroy()
   }
 
@@ -89,7 +104,12 @@ class AutoCaptureGuardService : Service() {
         startForeground(NOTICE_ID, notice)
       }
     } catch (_: Exception) {
-      AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+      val state = AutoCaptureFileStore.setGuardRunning(applicationContext, false)
+      AutoCaptureIpc.sendGuardStateChangedBroadcast(
+        applicationContext,
+        connected = state.listenerConnected,
+        running = state.guardRunning,
+      )
       stopSelf()
     }
   }

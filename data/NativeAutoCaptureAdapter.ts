@@ -47,12 +47,22 @@ export interface NativeAutoCaptureModule {
   supportsCrossProcessLiveEvents?(): boolean;
   addListener(eventName: 'onLiveDetection', listener: (detection: Record<string, unknown>) => void): EventSubscription;
   addListener(eventName: 'onDetectionQueued', listener: (payload: { draftId?: string }) => void): EventSubscription;
+  // Phase 20 M1 live guard/listener state event bridge. Optional so older
+  // native builds degrade honestly without subscribing to an undeclared event.
+  supportsGuardStateEvents?(): boolean;
+  addListener(eventName: 'onGuardStateChanged', listener: (payload: { connected?: unknown; running?: unknown }) => void): EventSubscription;
+}
+
+export interface GuardStateChangeEvent {
+  connected: boolean;
+  running: boolean;
 }
 
 export interface CrossProcessLiveAdapter extends NativeAutoCaptureSourceAdapter {
   supportsCrossProcessLiveEvents(): boolean;
   subscribeLiveDetections(listener: (detection: PendingNativeDetection) => void): () => void;
   subscribeDetectionQueued(listener: () => void): () => void;
+  subscribeGuardStateChanged?(listener: (event: GuardStateChangeEvent) => void): () => void;
 }
 
 function getNativeModule(): NativeAutoCaptureModule | null {
@@ -172,6 +182,28 @@ class OptionalNativeAutoCaptureAdapter implements CrossProcessLiveAdapter {
     }
   }
 
+  supportsGuardStateEvents(): boolean {
+    if (typeof this.nativeModule.supportsGuardStateEvents !== 'function') return false;
+    try {
+      return Boolean(this.nativeModule.supportsGuardStateEvents());
+    } catch {
+      return false;
+    }
+  }
+
+  subscribeGuardStateChanged(listener: (event: GuardStateChangeEvent) => void): () => void {
+    if (!this.supportsGuardStateEvents()) return () => undefined;
+    try {
+      const subscription = this.nativeModule.addListener('onGuardStateChanged', raw => {
+        const parsed = parseGuardStateChangeEvent(raw);
+        if (parsed) listener(parsed);
+      });
+      return () => subscription.remove();
+    } catch {
+      return () => undefined;
+    }
+  }
+
   subscribe(listener: (notification: NativeAutoCaptureNotification) => void): () => void {
     const subscription = this.nativeModule.addListener('onNotification', notification => {
       const safe = sanitizeNativeNotification(notification);
@@ -241,6 +273,28 @@ export function subscribeNativeDetectionQueued(
     return () => undefined;
   }
   return adapter.subscribeDetectionQueued(listener);
+}
+
+export function parseGuardStateChangeEvent(
+  raw: { connected?: unknown; running?: unknown } | null | undefined,
+): GuardStateChangeEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (typeof raw.connected !== 'boolean' || typeof raw.running !== 'boolean') return null;
+  return { connected: raw.connected, running: raw.running };
+}
+
+export function subscribeGuardStateChanged(
+  adapter: NativeAutoCaptureSourceAdapter,
+  listener: (event: GuardStateChangeEvent) => void,
+): () => void {
+  if (
+    adapter.capability !== 'available' ||
+    !isCrossProcessLiveAdapter(adapter) ||
+    typeof adapter.subscribeGuardStateChanged !== 'function'
+  ) {
+    return () => undefined;
+  }
+  return adapter.subscribeGuardStateChanged(listener);
 }
 
 // Converts a parsed cross-process native detection into the single AutoCaptureEvent

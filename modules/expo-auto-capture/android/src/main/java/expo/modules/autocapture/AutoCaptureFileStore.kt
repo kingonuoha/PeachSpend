@@ -8,22 +8,24 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.Locale
 
-// Phase 19 M1 cross-process atomic JSON store shared safely between the main
-// app process and the isolated :autocapture process. Uses an in-process mutex
-// combined with FileChannel.lock() (preventing OverlappingFileLockException
-// across threads while serializing access across OS processes) and atomic
-// temp-file rename inside filesDir/autocapture_ipc/.
+// Phase 19 M1 + Phase 20 M1 cross-process atomic JSON store shared safely
+// between the main app process and the isolated :autocapture process. Uses an
+// in-process mutex combined with FileChannel.lock() (preventing
+// OverlappingFileLockException across threads while serializing access across
+// OS processes) and atomic temp-file rename inside filesDir/autocapture_ipc/.
 //
 // Privacy rule: persists state flags, parsed detection fields, alert action
-// ids, and SHA-256 notification dedupe digests only. Never stores raw
-// notification text or logs anything.
+// ids, and SHA-256 notification/fingerprint dedupe digests only. Never stores
+// raw notification text or logs anything.
 object AutoCaptureFileStore {
   private const val IPC_DIR_NAME = "autocapture_ipc"
   private const val STATE_FILE_NAME = "state.json"
   private const val PENDING_DETECTIONS_FILE_NAME = "pending_detections.json"
   private const val ALERT_ACTIONS_FILE_NAME = "alert_actions.json"
   private const val SEEN_KEYS_FILE_NAME = "seen_keys.json"
+  private const val FINGERPRINTS_FILE_NAME = "dedupe_fingerprints.json"
 
   private const val LEGACY_STATE_PREFS = "expo_auto_capture"
   private const val LEGACY_CAPTURE_ENABLED_KEY = "capture_enabled"
@@ -33,17 +35,23 @@ object AutoCaptureFileStore {
 
   private const val MAX_PENDING_DETECTIONS = 50
   private const val MAX_SEEN_KEYS = 200
+  private const val MAX_FINGERPRINTS = 100
+  const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 15L * 60L * 1000L
+
+  private val WHITESPACE_COLLAPSE_PATTERN = Regex("""\s+""")
 
   private val stateMutex = Any()
   private val pendingMutex = Any()
   private val alertActionsMutex = Any()
   private val seenKeysMutex = Any()
+  private val fingerprintsMutex = Any()
 
   data class AutoCaptureState(
     val captureEnabled: Boolean = false,
     val listenerConnected: Boolean = false,
     val guardRunning: Boolean = false,
     val foregroundObserverActive: Boolean = false,
+    val lastForceRebindAtMs: Long = 0L,
   )
 
   fun readState(context: Context): AutoCaptureState {
@@ -77,20 +85,44 @@ object AutoCaptureFileStore {
 
   fun isCaptureEnabled(context: Context): Boolean = readState(context).captureEnabled
 
-  fun setCaptureEnabled(context: Context, enabled: Boolean) {
-    updateState(context) { it.copy(captureEnabled = enabled) }
+  fun setCaptureEnabled(context: Context, enabled: Boolean): AutoCaptureState {
+    return updateState(context) { it.copy(captureEnabled = enabled) }
   }
 
-  fun setListenerConnected(context: Context, connected: Boolean) {
-    updateState(context) { it.copy(listenerConnected = connected) }
+  fun setListenerConnected(context: Context, connected: Boolean): AutoCaptureState {
+    return updateState(context) { it.copy(listenerConnected = connected) }
   }
 
-  fun setGuardRunning(context: Context, running: Boolean) {
-    updateState(context) { it.copy(guardRunning = running) }
+  fun setGuardRunning(context: Context, running: Boolean): AutoCaptureState {
+    return updateState(context) { it.copy(guardRunning = running) }
   }
 
   fun setForegroundObserverActive(context: Context, active: Boolean) {
     updateState(context) { it.copy(foregroundObserverActive = active) }
+  }
+
+  // Atomically checks the 60-second cooldown across processes and records
+  // lastForceRebindAtMs when eligible so concurrent callers never thrash
+  // PackageManager component toggling.
+  fun tryClaimForceRebind(
+    context: Context,
+    nowMs: Long = System.currentTimeMillis(),
+    cooldownMs: Long = 60_000L,
+  ): Boolean {
+    val appContext = context.applicationContext
+    return try {
+      withCrossProcessLock(appContext, "state", stateMutex) { dir ->
+        val (current, _) = readStateLocked(appContext, dir)
+        val elapsed = nowMs - current.lastForceRebindAtMs
+        if (current.lastForceRebindAtMs > 0L && elapsed in 0L until cooldownMs) {
+          return@withCrossProcessLock false
+        }
+        writeStateLocked(dir, current.copy(lastForceRebindAtMs = nowMs))
+        true
+      }
+    } catch (_: Exception) {
+      false
+    }
   }
 
   fun enqueuePendingDetection(context: Context, entry: JSONObject): Boolean {
@@ -243,6 +275,77 @@ object AutoCaptureFileStore {
     }
   }
 
+  // Computes a privacy-preserving SHA-256 hex digest over normalized parsed
+  // fields only so push + SMS twins for the same transaction collapse within
+  // the 15-minute cross-channel window without persisting raw text.
+  fun buildCrossChannelFingerprint(
+    kind: String,
+    currency: String,
+    amount: Double,
+    merchant: String,
+  ): String {
+    val normalizedKind = kind.trim().lowercase(Locale.US)
+    val normalizedCurrency = currency.trim().uppercase(Locale.US)
+    val normalizedAmount = String.format(Locale.US, "%.2f", amount)
+    val normalizedMerchant = merchant.trim().lowercase(Locale.US).replace(WHITESPACE_COLLAPSE_PATTERN, " ")
+    return sha256Hex("$normalizedKind|$normalizedCurrency|$normalizedAmount|$normalizedMerchant")
+  }
+
+  // Atomically checks whether a cross-channel transaction fingerprint digest
+  // already arrived within the 15-minute TTL window. Prunes expired entries,
+  // stores ONLY SHA-256 hex digest + receivedAtMs (never raw notification
+  // text), and caps the ring buffer at 100 entries.
+  fun markFingerprintIfNew(
+    context: Context,
+    fingerprintHash: String,
+    receivedAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Boolean {
+    val cleanHash = fingerprintHash.trim()
+    if (cleanHash.isEmpty()) return false
+    val effectiveAt = if (receivedAtMs > 0L) receivedAtMs else nowMs
+    val cutoff = nowMs - CROSS_CHANNEL_DEDUP_WINDOW_MS
+    val appContext = context.applicationContext
+    return try {
+      withCrossProcessLock(appContext, "dedupe_fingerprints", fingerprintsMutex) { dir ->
+        val existing = readJsonArray(File(dir, FINGERPRINTS_FILE_NAME))
+        val retained = JSONArray()
+        var isDuplicate = false
+        for (i in 0 until existing.length()) {
+          val obj = existing.optJSONObject(i) ?: continue
+          val hash = obj.optString("hash", "").trim()
+          val at = obj.optLong("receivedAtMs", 0L)
+          if (hash.isEmpty() || at <= 0L) continue
+          val withinTwinWindow = kotlin.math.abs(effectiveAt - at) <= CROSS_CHANNEL_DEDUP_WINDOW_MS
+          if (hash == cleanHash && withinTwinWindow) {
+            isDuplicate = true
+          }
+          if (at >= cutoff || withinTwinWindow) {
+            retained.put(obj)
+          }
+        }
+        if (isDuplicate) {
+          if (retained.length() != existing.length()) {
+            writeAtomic(dir, FINGERPRINTS_FILE_NAME, retained.toString())
+          }
+          return@withCrossProcessLock false
+        }
+        val entry = JSONObject().apply {
+          put("hash", cleanHash)
+          put("receivedAtMs", effectiveAt)
+        }
+        retained.put(entry)
+        while (retained.length() > MAX_FINGERPRINTS) {
+          retained.remove(0)
+        }
+        writeAtomic(dir, FINGERPRINTS_FILE_NAME, retained.toString())
+        true
+      }
+    } catch (_: Exception) {
+      true
+    }
+  }
+
   private fun readStateLocked(context: Context, dir: File): Pair<AutoCaptureState, Boolean> {
     val file = File(dir, STATE_FILE_NAME)
     val obj = readJsonObject(file)
@@ -252,6 +355,7 @@ object AutoCaptureFileStore {
       listenerConnected = obj.optBoolean("listenerConnected", false),
       guardRunning = obj.optBoolean("guardRunning", false),
       foregroundObserverActive = obj.optBoolean("foregroundObserverActive", false),
+      lastForceRebindAtMs = obj.optLong("lastForceRebindAtMs", 0L),
     )
     if (!alreadyMigrated) {
       val migrated = migrateLegacyStateEnabled(context)
@@ -269,6 +373,7 @@ object AutoCaptureFileStore {
       put("listenerConnected", state.listenerConnected)
       put("guardRunning", state.guardRunning)
       put("foregroundObserverActive", state.foregroundObserverActive)
+      put("lastForceRebindAtMs", state.lastForceRebindAtMs)
       put("migratedLegacyPrefs", true)
     }
     writeAtomic(dir, STATE_FILE_NAME, obj.toString())

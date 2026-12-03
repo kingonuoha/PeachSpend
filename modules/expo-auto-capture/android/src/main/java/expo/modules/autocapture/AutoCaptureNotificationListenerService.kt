@@ -23,7 +23,12 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
   override fun onListenerConnected() {
     super.onListenerConnected()
     connectedInProcess = true
-    AutoCaptureFileStore.setListenerConnected(applicationContext, true)
+    val state = AutoCaptureFileStore.setListenerConnected(applicationContext, true)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
     registerScanActiveReceiver()
     if (AutoCaptureFileStore.isCaptureEnabled(applicationContext) && AutoCaptureModule.isListenerEnabled(applicationContext)) {
       AutoCaptureKeepAliveScheduler.schedule(applicationContext)
@@ -34,7 +39,12 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
   override fun onListenerDisconnected() {
     connectedInProcess = false
     unregisterScanActiveReceiver()
-    AutoCaptureFileStore.setListenerConnected(applicationContext, false)
+    val state = AutoCaptureFileStore.setListenerConnected(applicationContext, false)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
     if (AutoCaptureFileStore.isCaptureEnabled(applicationContext) && AutoCaptureModule.isListenerEnabled(applicationContext)) {
       AutoCaptureModule.requestListenerRebind(applicationContext)
       AutoCaptureKeepAliveScheduler.schedule(applicationContext)
@@ -45,7 +55,12 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
   override fun onDestroy() {
     connectedInProcess = false
     unregisterScanActiveReceiver()
-    AutoCaptureFileStore.setListenerConnected(applicationContext, false)
+    val state = AutoCaptureFileStore.setListenerConnected(applicationContext, false)
+    AutoCaptureIpc.sendGuardStateChangedBroadcast(
+      applicationContext,
+      connected = state.listenerConnected,
+      running = state.guardRunning,
+    )
     super.onDestroy()
   }
 
@@ -128,15 +143,34 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
     )
     if (!AutoCaptureFileStore.markSeenIfNew(applicationContext, dedupeHash)) return
 
+    val crossChannelMerchant = parsed.sourceName?.takeIf { it.isNotBlank() } ?: parsed.merchant
+    val fingerprintHash = AutoCaptureFileStore.buildCrossChannelFingerprint(
+      kind = parsed.kind,
+      currency = parsed.currency,
+      amount = parsed.amount,
+      merchant = crossChannelMerchant,
+    )
+    if (!AutoCaptureFileStore.markFingerprintIfNew(applicationContext, fingerprintHash, parsed.receivedAt)) return
+
     AutoCaptureModule.routeParsedDetection(applicationContext, parsed)
   }
 
   private fun shouldIgnoreNotification(sbn: StatusBarNotification): Boolean {
-    if (sbn.packageName == applicationContext.packageName) return true
+    val packageName = sbn.packageName?.trim().orEmpty()
+    if (packageName.isEmpty() || packageName == applicationContext.packageName) return true
+    if (AutoCaptureModule.isExcludedPackage(packageName)) return true
     if (sbn.isOngoing) return true
-    val flags = sbn.notification.flags
+    val notification = sbn.notification
+    val flags = notification.flags
     if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return true
     if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return true
+    if (
+      notification.category == Notification.CATEGORY_MESSAGE &&
+      !AutoCaptureModule.isSmsPackage(packageName) &&
+      !AutoCaptureModule.isSupportedPackage(packageName)
+    ) {
+      return true
+    }
     return false
   }
 
@@ -241,7 +275,9 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
     return null
   }
 
-  private fun hasAmountLikeSignal(combined: String): Boolean = AMOUNT_LIKE_PATTERN.containsMatchIn(combined)
+  private fun hasAmountLikeSignal(combined: String): Boolean {
+    return AutoCaptureNativeParser.hasCurrencyAmount(combined) || AMOUNT_LIKE_PATTERN.containsMatchIn(combined)
+  }
 
   companion object {
     @Volatile
@@ -250,7 +286,7 @@ class AutoCaptureNotificationListenerService : NotificationListenerService() {
     fun isConnectedInProcess(): Boolean = connectedInProcess
 
     private val AMOUNT_LIKE_PATTERN = Regex(
-      "(?:[$€£₦]|USD|EUR|GBP|NGN|N(?=\\s*\\d))\\s*\\d|\\d[\\d,]*\\.\\d{1,2}|\\d{1,3}(?:,\\d{3})+|\\b\\d{3,}\\b",
+      """(?:[$€£₦]|(?<![A-Za-z])(?:USD|EUR|GBP|NGN)(?![A-Za-z]))\s*\d|\b(?:amt|amount)\s*:\s*\d|\d[\d,]*\.\d{1,2}|\d{1,3}(?:,\d{3})+""",
       RegexOption.IGNORE_CASE,
     )
   }

@@ -29,11 +29,12 @@ class RecurringService {
           let itemCount = 0;
           let counter = 0;
 
+          const isIncome = t.type === 'income';
+
           // Catch-up: keep generating for each missed period until
           // we catch up to the present, or hit the safety cap.
           while (dueDate <= now && counter < MAX_CATCHUP) {
             const newId = `${t.id}_${dueDate}_${counter}`;
-            const isIncome = t.type === 'income';
 
             if (isIncome) {
               await databaseService.insertIncome({
@@ -83,10 +84,12 @@ class RecurringService {
           await databaseService.updateRecurringNextDue(t.id, dueDate);
 
           if (itemCount > 0) {
-            notificationService.scheduleExpenseNotification(
-              t.merchant,
-              `${formatCurrency(t.amount, t.currency)} (${itemCount} recurring item${itemCount > 1 ? 's' : ''})`
-            );
+            const formattedAmount = `${formatCurrency(t.amount, t.currency)} (${itemCount} recurring item${itemCount > 1 ? 's' : ''})`;
+            if (isIncome) {
+              notificationService.scheduleIncomeNotification(t.merchant, formattedAmount);
+            } else {
+              notificationService.scheduleExpenseNotification(t.merchant, formattedAmount);
+            }
             // Persisted recurring reminder the S-14 list routes to S-15 (FR-14.3).
             // The body carries no amount, so a hidden-prices setting cannot leak.
             try {
