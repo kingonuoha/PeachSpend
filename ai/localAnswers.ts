@@ -1,4 +1,9 @@
 import type { Expense } from '../types/database';
+import {
+  calendarMonth, calendarQuarter, calendarWeek, resolvePreviousTimeframePeriod, resolveTimeframePeriod,
+  shiftCalendarMonth, shiftCalendarQuarter, shiftCalendarWeek,
+} from '../data/calendarPeriods';
+import type { InsightTimeframe } from '../data/InsightContracts';
 import { formatCurrency, resolveDisplayCurrency } from '../utils/currency';
 import { buildComparisonChart, buildDonutChart, type ChatChartSpec } from './chatCharts';
 
@@ -13,10 +18,19 @@ import { buildComparisonChart, buildDonutChart, type ChatChartSpec } from './cha
 // Anything this module does not recognise is reported as `cannot_answer`. It never
 // guesses at an intent and never returns a total it did not read, which is the whole
 // difference between degrading honestly and inventing an answer.
+//
+// Every period is resolved by the one shared calendar resolver in
+// data/calendarPeriods.ts, the same one Insights and the Spending Recap use, so a
+// chat answer can never disagree with the screen about where a week or a quarter
+// starts.
 
 export type LocalAnswerIntent =
   | 'week_total'
+  | 'last_week_total'
   | 'month_total'
+  | 'last_month_total'
+  | 'quarter_total'
+  | 'last_quarter_total'
   | 'category_breakdown'
   | 'recent_expenses'
   | 'period_comparison';
@@ -67,53 +81,115 @@ export type LocalAnswer =
   | { status: 'cannot_answer'; reason: LocalAnswerUnavailableReason };
 
 export const LOCAL_ANSWER_RECENT_LIMIT = 5;
-const DAY_MS = 86_400_000;
 
-function startOfLocalDay(now: number): number {
-  const date = new Date(now);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-}
+// The seven day-based totals share one answer path; only the period and the
+// label differ, so a new duration cannot answer with a different sentence shape.
+const TOTAL_TIMEFRAMES: Partial<Record<LocalAnswerIntent, InsightTimeframe>> = {
+  week_total: 'week',
+  last_week_total: 'last_week',
+  month_total: 'month',
+  last_month_total: 'last_month',
+  quarter_total: 'this_quarter',
+  last_quarter_total: 'last_quarter',
+};
+
+const TOTAL_LABELS: Partial<Record<LocalAnswerIntent, string>> = {
+  week_total: 'This week',
+  last_week_total: 'Last week',
+  month_total: 'This month',
+  last_month_total: 'Last month',
+  quarter_total: 'This quarter',
+  last_quarter_total: 'Last quarter',
+};
+
+// Comparison copy is title case because the existing chat cards render it that way.
+// `previous` is the label of the calendar-previous unit, which the shared resolver
+// computes; for a comparison anchored on "last week" the previous unit is the week
+// before it, so the copy says so rather than claiming "last week" twice.
+const COMPARISON_LABELS: Partial<Record<InsightTimeframe, { current: string; previous: string }>> = {
+  week: { current: 'This Week', previous: 'Last Week' },
+  last_week: { current: 'Last Week', previous: 'The Week Before' },
+  month: { current: 'This Month', previous: 'Last Month' },
+  last_month: { current: 'Last Month', previous: 'The Month Before' },
+  this_quarter: { current: 'This Quarter', previous: 'Last Quarter' },
+  last_quarter: { current: 'Last Quarter', previous: 'The Quarter Before' },
+};
+
+const DEFAULT_COMPARISON_LABELS = { current: 'This Month', previous: 'Last Month' };
 
 export function localAnswerWeekRange(now: number): { start: number; end: number } {
-  const start = startOfLocalDay(now) - 6 * DAY_MS;
-  return { start, end: start + 7 * DAY_MS - 1 };
+  return calendarWeek(now);
+}
+
+export function localAnswerLastWeekRange(now: number): { start: number; end: number } {
+  return shiftCalendarWeek(calendarWeek(now), -1);
 }
 
 export function localAnswerMonthRange(now: number): { start: number; end: number } {
-  const date = new Date(now);
-  return {
-    start: new Date(date.getFullYear(), date.getMonth(), 1).getTime(),
-    end: new Date(date.getFullYear(), date.getMonth() + 1, 0, 23, 59, 59, 999).getTime(),
-  };
+  return calendarMonth(now);
 }
 
 export function localAnswerPreviousMonthRange(now: number): { start: number; end: number } {
-  const date = new Date(now);
-  return {
-    start: new Date(date.getFullYear(), date.getMonth() - 1, 1).getTime(),
-    end: new Date(date.getFullYear(), date.getMonth(), 0, 23, 59, 59, 999).getTime(),
-  };
+  return shiftCalendarMonth(calendarMonth(now), -1);
 }
 
-function localAnswerPreviousWeekRange(now: number): { start: number; end: number } {
-  const current = localAnswerWeekRange(now);
-  return { start: current.start - 7 * DAY_MS, end: current.start - 1 };
+export function localAnswerQuarterRange(now: number): { start: number; end: number } {
+  return calendarQuarter(now);
 }
 
-function isWeekQuestion(lower: string): boolean {
-  return /\b(this week|last week|past week|last 7 days|week)\b/.test(lower);
+export function localAnswerLastQuarterRange(now: number): { start: number; end: number } {
+  return shiftCalendarQuarter(calendarQuarter(now), -1);
+}
+
+// The earliest mention wins, so "compare last month to this month" is anchored on
+// the first period the user named rather than always on the current one.
+function firstMention(lower: string, patterns: [RegExp, InsightTimeframe][]): InsightTimeframe | null {
+  let best: { index: number; timeframe: InsightTimeframe } | null = null;
+  for (const [pattern, timeframe] of patterns) {
+    const match = pattern.exec(lower);
+    if (match && (best === null || match.index < best.index)) best = { index: match.index, timeframe };
+  }
+  return best?.timeframe ?? null;
+}
+
+function comparisonTimeframe(lower: string): InsightTimeframe {
+  if (/\bquarter\b/.test(lower)) {
+    return firstMention(lower, [
+      [/\blast quarter\b/, 'last_quarter'],
+      [/\b(this|current) quarter\b/, 'this_quarter'],
+      [/\bquarter\b/, 'this_quarter'],
+    ]) ?? 'this_quarter';
+  }
+  if (/\bweek\b/.test(lower)) {
+    return firstMention(lower, [
+      [/\blast week\b/, 'last_week'],
+      [/\b(this|current) week\b/, 'week'],
+      [/\bweek\b/, 'week'],
+    ]) ?? 'week';
+  }
+  return firstMention(lower, [
+    [/\blast month\b/, 'last_month'],
+    [/\b(this|current) month\b/, 'month'],
+    [/\bmonth\b/, 'month'],
+  ]) ?? 'month';
 }
 
 // Ordered, and every literal is lowercase because the input is lowercased first.
 // The order is the disambiguation: a comparison question mentions a period, and a
 // category question mentions spending, so both are matched before the period totals.
+// Within the totals, "last" is tested before the plain unit so "last week" cannot
+// fall through to the "this week" pattern.
 export function classifyLocalQuestion(question: string): LocalAnswerIntent | null {
   const lower = question.toLowerCase();
   if (/\b(compare|compared|versus)\b|\bvs\b|difference between|more than (last|previous)/.test(lower)) return 'period_comparison';
   if (/by category|category breakdown|breakdown|categories|where did my money go/.test(lower)) return 'category_breakdown';
   if (/recent|latest|newest|last few|show .*(expenses|transactions)|what did i spend/.test(lower)) return 'recent_expenses';
-  if (/\b(this week|past week|last 7 days|week so far)\b/.test(lower)) return 'week_total';
+  if (/\b(last quarter|previous quarter)\b/.test(lower)) return 'last_quarter_total';
+  if (/\b(this quarter|current quarter|quarter so far)\b/.test(lower)) return 'quarter_total';
+  if (/\b(last month|previous month)\b/.test(lower)) return 'last_month_total';
   if (/\b(this month|current month|month so far|last 30 days|past month)\b/.test(lower)) return 'month_total';
+  if (/\b(last week|previous week)\b/.test(lower)) return 'last_week_total';
+  if (/\b(this week|past week|last 7 days|week so far)\b/.test(lower)) return 'week_total';
   return null;
 }
 
@@ -133,6 +209,10 @@ function categoryLabel(categoryId: string, titles: Map<string, string>): string 
   // Falls back to the stored id rather than inventing a prettier name for a category
   // that has no row, so a label always traces to data.
   return titles.get(categoryId) ?? categoryId;
+}
+
+function expenseCountText(count: number): string {
+  return `${count} ${count === 1 ? 'expense' : 'expenses'}`;
 }
 
 export async function answerLocalQuestion(
@@ -178,35 +258,34 @@ export async function answerLocalQuestion(
   }
 
   if (intent === 'period_comparison') {
-    const week = isWeekQuestion(question.toLowerCase());
-    const currentRange = week ? localAnswerWeekRange(now) : localAnswerMonthRange(now);
-    const previousRange = week ? localAnswerPreviousWeekRange(now) : localAnswerPreviousMonthRange(now);
-    const currentLabel = week ? 'This Week' : 'This Month';
-    const previousLabel = week ? 'Last Week' : 'Last Month';
+    const timeframe = comparisonTimeframe(question.toLowerCase());
+    const labels = COMPARISON_LABELS[timeframe] ?? DEFAULT_COMPARISON_LABELS;
+    const currentRange = resolveTimeframePeriod(timeframe, undefined, undefined, now);
+    const previousRange = resolvePreviousTimeframePeriod(timeframe, currentRange);
     const [current, previous] = await Promise.all([
       port.getMonthlySummary(currentRange.start, currentRange.end),
       port.getMonthlySummary(previousRange.start, previousRange.end),
     ]);
     // A zero total is a real answer, so this intent answers even on an empty ledger.
     const comparison = previous.totalSpent > 0
-      ? `${previousLabel} was ${formatCurrency(previous.totalSpent, currency)}.`
-      : `${previousLabel} had no recorded spending.`;
+      ? `${labels.previous} was ${formatCurrency(previous.totalSpent, currency)}.`
+      : `${labels.previous} had no recorded spending.`;
     return {
       status: 'answered',
       intent,
-      text: `${currentLabel} you spent ${formatCurrency(current.totalSpent, currency)} across ${current.expenseCount} ${current.expenseCount === 1 ? 'expense' : 'expenses'}. ${comparison}`,
-      chart: buildComparisonChart('Spending Comparison', currency, { label: currentLabel, value: current.totalSpent }, { label: previousLabel, value: previous.totalSpent }),
+      text: `${labels.current} you spent ${formatCurrency(current.totalSpent, currency)} across ${expenseCountText(current.expenseCount)}. ${comparison}`,
+      chart: buildComparisonChart('Spending Comparison', currency, { label: labels.current, value: current.totalSpent }, { label: labels.previous, value: previous.totalSpent }),
       expenses: [],
     };
   }
 
-  const range = intent === 'week_total' ? localAnswerWeekRange(now) : localAnswerMonthRange(now);
+  const timeframe = TOTAL_TIMEFRAMES[intent] ?? 'month';
+  const range = resolveTimeframePeriod(timeframe, undefined, undefined, now);
   const summary = await port.getMonthlySummary(range.start, range.end);
-  const label = intent === 'week_total' ? 'This week' : 'This month';
   return {
     status: 'answered',
     intent,
-    text: `${label} you spent ${formatCurrency(summary.totalSpent, currency)} across ${summary.expenseCount} ${summary.expenseCount === 1 ? 'expense' : 'expenses'}.`,
+    text: `${TOTAL_LABELS[intent] ?? 'This month'} you spent ${formatCurrency(summary.totalSpent, currency)} across ${expenseCountText(summary.expenseCount)}.`,
     chart: null,
     expenses: [],
   };

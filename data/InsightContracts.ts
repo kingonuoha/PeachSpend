@@ -7,7 +7,19 @@ import type {
 // S-03 Insights contracts (FR-03.1-03.5). The narrative is always computable
 // locally from real period data; the AI text is an enhancement layered on top,
 // never the only source. The timeframe drives both the snapshot and the digest.
-export type InsightTimeframe = 'week' | 'month' | 'all' | 'custom';
+//
+// All eight durations the product offers are first-class here. The four calendar
+// units are paired with their own previous unit, so "last week" is a real
+// selection rather than an arithmetic shortcut on top of "week".
+export type InsightTimeframe =
+  | 'week'
+  | 'last_week'
+  | 'month'
+  | 'last_month'
+  | 'this_quarter'
+  | 'last_quarter'
+  | 'all'
+  | 'custom';
 
 export interface InsightTimeframeQuery {
   timeframe: InsightTimeframe;

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Expense } from '../types/database';
 import {
-  answerLocalQuestion, classifyLocalQuestion, localAnswerMonthRange, localAnswerPreviousMonthRange,
+  answerLocalQuestion, classifyLocalQuestion, localAnswerLastQuarterRange, localAnswerLastWeekRange,
+  localAnswerMonthRange, localAnswerPreviousMonthRange, localAnswerQuarterRange,
   localAnswerWeekRange, LOCAL_ANSWER_RECENT_LIMIT, type LocalAnswerPort,
 } from './localAnswers';
 
@@ -9,6 +10,9 @@ const NOW = new Date(2026, 9, 24, 12, 0, 0).getTime();
 const MONTH = localAnswerMonthRange(NOW);
 const PREVIOUS_MONTH = localAnswerPreviousMonthRange(NOW);
 const WEEK = localAnswerWeekRange(NOW);
+const LAST_WEEK = localAnswerLastWeekRange(NOW);
+const QUARTER = localAnswerQuarterRange(NOW);
+const LAST_QUARTER = localAnswerLastQuarterRange(NOW);
 
 const expense = (overrides: Partial<Expense> = {}): Expense => ({
   id: 'e1', merchant: 'Cafe', amount: 20, currency: 'USD', category: 'dining',
@@ -82,15 +86,52 @@ describe('local answer intent classification', () => {
   it('matches a comparison before the period it mentions', () => {
     expect(classifyLocalQuestion('this month versus last month')).toBe('period_comparison');
   });
+
+  it('recognises every supported duration total, including last week, last month and both quarters', () => {
+    expect(classifyLocalQuestion('How much did I spend last week?')).toBe('last_week_total');
+    expect(classifyLocalQuestion('How much did I spend last month?')).toBe('last_month_total');
+    expect(classifyLocalQuestion('How much did I spend this quarter?')).toBe('quarter_total');
+    expect(classifyLocalQuestion('How much did I spend last quarter?')).toBe('last_quarter_total');
+    // A duration question that names a previous unit must not fall through to the
+    // current-unit pattern of the same family.
+    expect(classifyLocalQuestion('previous week spending')).toBe('last_week_total');
+    expect(classifyLocalQuestion('previous quarter spending')).toBe('last_quarter_total');
+  });
 });
 
 describe('local answer periods', () => {
-  it('covers today and the six days before it for the week', () => {
-    // Asserted as bounds rather than as a local calendar date, so the test holds in a
-    // timezone with a daylight saving transition inside the window.
-    expect(WEEK.end - WEEK.start).toBe(7 * 86_400_000 - 1);
+  it('covers the Monday to Sunday calendar week that contains now', () => {
+    // 24 October 2026 is a Saturday, so the week is Monday 19 to Sunday 25.
+    expect(WEEK.start).toBe(new Date(2026, 9, 19).getTime());
+    expect(WEEK.end).toBe(new Date(2026, 9, 25, 23, 59, 59, 999).getTime());
+    expect(new Date(WEEK.start).getDay()).toBe(1);
     expect(WEEK.start).toBeLessThanOrEqual(NOW);
     expect(WEEK.end).toBeGreaterThanOrEqual(NOW);
+  });
+
+  it('covers the previous calendar week and the two most recent quarters', () => {
+    expect(LAST_WEEK).toEqual({
+      start: new Date(2026, 9, 12).getTime(),
+      end: new Date(2026, 9, 18, 23, 59, 59, 999).getTime(),
+    });
+    expect(QUARTER).toEqual({
+      start: new Date(2026, 9, 1).getTime(),
+      end: new Date(2026, 11, 31, 23, 59, 59, 999).getTime(),
+    });
+    expect(LAST_QUARTER).toEqual({
+      start: new Date(2026, 6, 1).getTime(),
+      end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime(),
+    });
+    // January resolves its previous month and quarter into the previous year.
+    const january = new Date(2026, 0, 20, 12).getTime();
+    expect(localAnswerPreviousMonthRange(january)).toEqual({
+      start: new Date(2025, 11, 1).getTime(),
+      end: new Date(2025, 11, 31, 23, 59, 59, 999).getTime(),
+    });
+    expect(localAnswerLastQuarterRange(january)).toEqual({
+      start: new Date(2025, 9, 1).getTime(),
+      end: new Date(2025, 11, 31, 23, 59, 59, 999).getTime(),
+    });
   });
 
   it('covers the calendar month and the one before it', () => {
@@ -237,6 +278,85 @@ describe('local answer resolver', () => {
     const answer = await answerLocalQuestion(readPort, 'How much did I spend this month?', NOW);
 
     expect(answer.status === 'answered' && answer.text).toBe('This month you spent $0 across 0 expenses.');
+  });
+
+  it('answers last week and last quarter from the shared calendar boundaries', async () => {
+    const { port: readPort, calls, setSummary } = port();
+    setSummary(LAST_WEEK.start, LAST_WEEK.end, { totalSpent: 42, expenseCount: 2 });
+    setSummary(LAST_QUARTER.start, LAST_QUARTER.end, { totalSpent: 700, expenseCount: 9 });
+
+    const lastWeek = await answerLocalQuestion(readPort, 'How much did I spend last week?', NOW);
+    expect(lastWeek).toMatchObject({ status: 'answered', intent: 'last_week_total' });
+    expect(lastWeek.status === 'answered' && lastWeek.text).toBe('Last week you spent $42 across 2 expenses.');
+
+    const lastQuarter = await answerLocalQuestion(readPort, 'How much did I spend last quarter?', NOW);
+    expect(lastQuarter).toMatchObject({ status: 'answered', intent: 'last_quarter_total' });
+    expect(lastQuarter.status === 'answered' && lastQuarter.text).toBe('Last quarter you spent $700 across 9 expenses.');
+
+    expect(calls.summary).toEqual([
+      { start: LAST_WEEK.start, end: LAST_WEEK.end },
+      { start: LAST_QUARTER.start, end: LAST_QUARTER.end },
+    ]);
+  });
+
+  it('answers this quarter and last month from the shared calendar boundaries', async () => {
+    const { port: readPort, calls, setSummary } = port();
+    setSummary(QUARTER.start, QUARTER.end, { totalSpent: 310, expenseCount: 4 });
+    setSummary(PREVIOUS_MONTH.start, PREVIOUS_MONTH.end, { totalSpent: 95, expenseCount: 1 });
+
+    const quarter = await answerLocalQuestion(readPort, 'How much did I spend this quarter?', NOW);
+    expect(quarter.status === 'answered' && quarter.text).toBe('This quarter you spent $310 across 4 expenses.');
+
+    const lastMonth = await answerLocalQuestion(readPort, 'How much did I spend last month?', NOW);
+    expect(lastMonth.status === 'answered' && lastMonth.text).toBe('Last month you spent $95 across 1 expense.');
+
+    expect(calls.summary).toEqual([
+      { start: QUARTER.start, end: QUARTER.end },
+      { start: PREVIOUS_MONTH.start, end: PREVIOUS_MONTH.end },
+    ]);
+  });
+
+  it('compares quarters and anchors on the first period the question names', async () => {
+    const { port: readPort, calls, setSummary } = port();
+    setSummary(QUARTER.start, QUARTER.end, { totalSpent: 500, expenseCount: 5 });
+    setSummary(LAST_QUARTER.start, LAST_QUARTER.end, { totalSpent: 400, expenseCount: 4 });
+
+    const answer = await answerLocalQuestion(readPort, 'Compare this quarter to last quarter', NOW);
+
+    expect(answer.status).toBe('answered');
+    if (answer.status !== 'answered') return;
+    expect(answer.text).toBe('This Quarter you spent $500 across 5 expenses. Last Quarter was $400.');
+    expect(answer.chart).toEqual({
+      kind: 'bar',
+      title: 'Spending Comparison',
+      currency: 'USD',
+      data: [{ label: 'This Quarter', value: 500 }, { label: 'Last Quarter', value: 400 }],
+    });
+    expect(calls.summary).toEqual([
+      { start: QUARTER.start, end: QUARTER.end },
+      { start: LAST_QUARTER.start, end: LAST_QUARTER.end },
+    ]);
+
+    // Anchored on the first period named, so a comparison starting at last month
+    // compares September against August rather than against the current month.
+    const reverse = await answerLocalQuestion(readPort, 'compare last month to this month', NOW);
+    expect(reverse.status === 'answered' && reverse.text.startsWith('Last Month you spent')).toBe(true);
+    expect(calls.summary.slice(2)).toEqual([
+      { start: PREVIOUS_MONTH.start, end: PREVIOUS_MONTH.end },
+      { start: new Date(2026, 7, 1).getTime(), end: new Date(2026, 7, 31, 23, 59, 59, 999).getTime() },
+    ]);
+  });
+
+  it('compares last week against the week before it rather than claiming last week twice', async () => {
+    const { port: readPort, setSummary } = port();
+    setSummary(LAST_WEEK.start, LAST_WEEK.end, { totalSpent: 30, expenseCount: 1 });
+
+    const answer = await answerLocalQuestion(readPort, 'Compare last week to this week', NOW);
+
+    expect(answer.status).toBe('answered');
+    if (answer.status !== 'answered') return;
+    expect(answer.text).toBe('Last Week you spent $30 across 1 expense. The Week Before had no recorded spending.');
+    expect(answer.chart).toMatchObject({ data: [{ label: 'Last Week', value: 30 }, { label: 'The Week Before', value: 0 }] });
   });
 
   it('reports no data for a category breakdown or a recent list on an empty ledger', async () => {

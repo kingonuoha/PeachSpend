@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { SqliteCaptureRepository } from './CaptureRepository';
 import type { Expense } from '../types/database';
 import type { CaptureCandidate } from './contracts';
+import { computeNextDueDate } from './RecurringDataService';
 
 const existingExpense: Expense = {
   id: 'existing',
@@ -163,5 +164,124 @@ describe('SqliteCaptureRepository reimbursable persistence', () => {
     const columns = insert[0].slice(insert[0].indexOf('(') + 1, insert[0].indexOf(')')).split(',').map(column => column.trim());
     expect(insert[1][columns.indexOf('is_reimbursable')]).toBe(1);
     expect(insert[1][columns.indexOf('source')]).toBe('manual');
+  });
+});
+
+// Phase 21, Issue 5. Repeats now offers daily, weekly, monthly and custom for
+// both entry kinds, so the capture handoff is exercised for all four against the
+// row it actually inserts, not against the normalized helper alone.
+describe('SqliteCaptureRepository recurring template handoff', () => {
+  const anchor = new Date(2026, 0, 1, 15, 30).getTime(); // Thursday
+
+  function handoffRepository() {
+    const runAsync = vi.fn().mockResolvedValue(undefined);
+    const getFirstAsync = vi.fn().mockResolvedValue(null);
+    const repository = new SqliteCaptureRepository({ runAsync, getFirstAsync } as never);
+    const insertParams = () => {
+      const insert = runAsync.mock.calls.find(([sql]) => typeof sql === 'string' && sql.includes('INSERT INTO recurring_templates')) as [string, unknown[]];
+      return insert[1];
+    };
+    return { repository, insertParams };
+  }
+
+  it('persists a daily expense schedule with its next occurrence after the saved date', async () => {
+    const { repository, insertParams } = handoffRepository();
+
+    await repository.getRecurringTemplateHandoff().createFromCapture({
+      merchant: 'Gym', amount: 40, currency: 'USD', category: 'health', date: anchor, source: 'manual',
+      isRecurring: true, recurrenceInterval: 'daily',
+    });
+
+    const params = insertParams();
+    expect(params[1]).toBe('Gym');
+    expect(params[6]).toBe('daily');
+    expect(params[7]).toBeNull();
+    expect(params[9]).toBe('expense');
+    expect(params[8]).toBe(computeNextDueDate('daily', [], anchor));
+    expect(params[8]).not.toBe(anchor);
+  });
+
+  it('persists a weekly income schedule with the income type', async () => {
+    const { repository, insertParams } = handoffRepository();
+
+    await repository.getRecurringTemplateHandoff().createFromCapture({
+      sourceName: 'Payroll', amount: 900, currency: 'USD', category: 'salary', date: anchor, source: 'manual',
+      isRecurring: true, recurrenceInterval: 'weekly',
+    });
+
+    const params = insertParams();
+    expect(params[1]).toBe('Payroll');
+    expect(params[6]).toBe('weekly');
+    expect(params[9]).toBe('income');
+    expect(params[8]).toBe(computeNextDueDate('weekly', [], anchor));
+  });
+
+  it('keeps custom weekdays for both an expense and an income schedule', async () => {
+    const expense = handoffRepository();
+    await expense.repository.getRecurringTemplateHandoff().createFromCapture({
+      merchant: 'Market', amount: 60, currency: 'USD', category: 'groceries', date: anchor, source: 'manual',
+      isRecurring: true, recurrenceInterval: 'custom', recurrenceDays: '[1,3]',
+    });
+    expect(expense.insertParams()[6]).toBe('custom');
+    expect(expense.insertParams()[7]).toBe('[1,3]');
+    expect(expense.insertParams()[8]).toBe(computeNextDueDate('custom', [1, 3], anchor));
+
+    const income = handoffRepository();
+    await income.repository.getRecurringTemplateHandoff().createFromCapture({
+      sourceName: 'Client', amount: 500, currency: 'USD', category: 'other', date: anchor, source: 'manual',
+      isRecurring: true, recurrenceInterval: 'custom', recurrenceDays: '[5]',
+    });
+    expect(income.insertParams()[6]).toBe('custom');
+    expect(income.insertParams()[7]).toBe('[5]');
+    expect(income.insertParams()[9]).toBe('income');
+    expect(income.insertParams()[8]).toBe(computeNextDueDate('custom', [5], anchor));
+  });
+
+  it('falls back to monthly for an interval the app does not offer', async () => {
+    const { repository, insertParams } = handoffRepository();
+
+    await repository.getRecurringTemplateHandoff().createFromCapture({
+      merchant: 'Gym', amount: 40, currency: 'USD', category: 'health', date: anchor, source: 'manual',
+      isRecurring: true, recurrenceInterval: 'yearly',
+    });
+
+    expect(insertParams()[6]).toBe('monthly');
+    expect(insertParams()[7]).toBeNull();
+  });
+});
+
+// Phase 21, Issue 6. The merchant rule already says a record with no name has no
+// identity to compare; the same now holds for an income source.
+describe('income duplicate identity with an optional source name', () => {
+  it('does not match an income row that has no source name', async () => {
+    const getFirstAsync = vi.fn().mockResolvedValue({ id: 'existing', source: '', amount: 50, currency: 'USD', category: 'other', date: 1, created_at: 1 });
+    const repository = new SqliteCaptureRepository({ getFirstAsync } as never);
+
+    await expect(repository.findIncomeDuplicate({ sourceName: '', amount: 50, date: 1 })).resolves.toBeNull();
+    expect(getFirstAsync).not.toHaveBeenCalled();
+  });
+
+  it('keeps matching a named source against the stored row', async () => {
+    const existing = { id: 'existing', source: 'Employer', amount: 50, currency: 'USD', category: 'salary', date: 1, created_at: 1 };
+    const getFirstAsync = vi.fn().mockResolvedValue(existing);
+    const repository = new SqliteCaptureRepository({ getFirstAsync } as never);
+
+    await expect(repository.findIncomeDuplicate({ sourceName: 'employer', amount: 50, date: 1 }))
+      .resolves.toEqual({ existing, reason: 'source_amount_24h' });
+  });
+
+  it('writes a manual income with no source name and refuses a blank one from a parser', async () => {
+    const getFirstAsync = vi.fn().mockResolvedValue(null);
+    const runAsync = vi.fn().mockResolvedValue(undefined);
+    const repository = new SqliteCaptureRepository({ getFirstAsync, runAsync } as never);
+
+    await expect(repository.saveIncome({ sourceName: '', amount: 50, currency: 'USD', category: 'other', date: 1, source: 'manual' }))
+      .resolves.toMatchObject({ source: '', amount: 50 });
+
+    const insert = runAsync.mock.calls.find(([sql]) => typeof sql === 'string' && sql.includes('INSERT INTO income')) as [string, unknown[]];
+    expect(insert[1][1]).toBe('');
+
+    await expect(repository.saveIncome({ sourceName: '', amount: 50, currency: 'USD', category: 'other', date: 1, source: 'import' }))
+      .rejects.toMatchObject({ name: 'IncomeValidationError', field: 'sourceName' });
   });
 });

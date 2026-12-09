@@ -1,7 +1,7 @@
 import type { CaptureCandidate } from '../data/contracts';
 
 export type AiProvider = 'gemini' | 'openrouter';
-export type AiFeature = 'receipt_ocr' | 'chat' | 'narrative_insight' | 'auto_capture' | 'semantic_search';
+export type AiFeature = 'receipt_ocr' | 'chat' | 'narrative_insight' | 'auto_capture' | 'semantic_search' | 'voice_capture';
 // The runtime list is the source of the union, so a caller that has to walk every
 // code (the failure message table test, or a screen that enumerates them) cannot
 // drift from the type. Members and their meaning are unchanged.
@@ -90,7 +90,20 @@ export function getAiErrorMessage(code: AiErrorCode, context: AiMessageContext =
   return PROVIDER_MESSAGE[code];
 }
 
-export interface ProviderRequest { feature: AiFeature; prompt: string; imageBase64?: string; model: string; signal?: AbortSignal; }
+// `audioBase64` and `audioMimeType` are transient voice-capture input (Phase 21,
+// Issue 11). They travel only on the request that needs them, are never persisted,
+// never logged, and are dropped as soon as the call returns. Gemini forwards them
+// as `inline_data`; a provider that cannot accept audio simply ignores them, and
+// the offline parser still produces drafts from the transcript.
+export interface ProviderRequest {
+  feature: AiFeature;
+  prompt: string;
+  imageBase64?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  model: string;
+  signal?: AbortSignal;
+}
 export interface ProviderResponse { text: string; provider: AiProvider; model: string; }
 export interface AiProviderClient { readonly provider: AiProvider; generate(request: ProviderRequest, apiKey: string): Promise<ProviderResponse>; }
 export interface ChatProviderMessage { role: 'system' | 'user' | 'assistant'; content: string | ChatImageContent[]; }
@@ -100,7 +113,14 @@ export interface ProviderModel { id: string; displayName: string; isFree?: boole
 export interface ReceiptParseResult { legibility: 'good' | 'poor'; items: CaptureCandidate[]; }
 
 export const OFFLINE_POLICY: Record<AiFeature, 'visible_failure' | 'local_fallback' | 'queue_on_reconnect'> = {
-  receipt_ocr: 'visible_failure', chat: 'local_fallback', narrative_insight: 'local_fallback', auto_capture: 'queue_on_reconnect', semantic_search: 'local_fallback',
+  receipt_ocr: 'visible_failure',
+  chat: 'local_fallback',
+  narrative_insight: 'local_fallback',
+  auto_capture: 'queue_on_reconnect',
+  semantic_search: 'local_fallback',
+  // Voice capture always has a deterministic local extractor over the transcript,
+  // so a missing connection or key degrades to real drafts instead of a dead end.
+  voice_capture: 'local_fallback',
 };
 
 export type ReceiptOcrAvailability = 'ready' | 'offline' | 'missing_key';

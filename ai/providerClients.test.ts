@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { chatWithProvider, listProviderModels, openRouterClient, PROVIDER_REQUEST_TIMEOUT_MS } from './providerClients';
+import { chatWithProvider, geminiClient, listProviderModels, openRouterClient, PROVIDER_REQUEST_TIMEOUT_MS } from './providerClients';
 
 describe('provider client boundary', () => {
   beforeEach(() => vi.restoreAllMocks());
@@ -53,5 +53,55 @@ describe('provider client boundary', () => {
     await vi.advanceTimersByTimeAsync(PROVIDER_REQUEST_TIMEOUT_MS);
     await expect(settled).resolves.toMatchObject({ error: { code: 'timeout', retryable: true } });
     vi.useRealTimers();
+  });
+});
+
+// Phase 21, Issue 11. Voice capture attaches transient audio to one request. It is
+// forwarded as Gemini inline_data and never stored; OpenRouter stays text only,
+// which is the documented provider gap, and the local parser covers that case.
+describe('transient voice audio', () => {
+  interface GeminiPart { text?: string; inline_data?: { mime_type: string; data: string } }
+
+  it('forwards audio to Gemini as an inline_data part without touching the prompt', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { contents: { role: string; parts: GeminiPart[] }[] };
+      expect(body.contents[0].parts).toEqual([
+        { text: 'extract transactions' },
+        { inline_data: { mime_type: 'audio/m4a', data: 'AAAA' } },
+      ]);
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"items":[]}' }] } }] }), { status: 200 });
+    });
+
+    await expect(geminiClient.generate({
+      feature: 'voice_capture', model: 'gemini-2.5-flash', prompt: 'extract transactions', audioBase64: 'AAAA', audioMimeType: 'audio/m4a',
+    }, 'key')).resolves.toMatchObject({ text: '{"items":[]}' });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('honours the supplied mime type and falls back to audio/m4a', async () => {
+    const mimeTypes: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { contents: { parts: GeminiPart[] }[] };
+      const inline = body.contents[0].parts.find(part => part.inline_data);
+      mimeTypes.push(inline?.inline_data?.mime_type ?? '');
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }), { status: 200 });
+    });
+
+    await geminiClient.generate({ feature: 'voice_capture', model: 'm', prompt: 'p', audioBase64: 'AAAA', audioMimeType: 'audio/3gpp' }, 'key');
+    await geminiClient.generate({ feature: 'voice_capture', model: 'm', prompt: 'p', audioBase64: 'AAAA' }, 'key');
+
+    expect(mimeTypes).toEqual(['audio/3gpp', 'audio/m4a']);
+  });
+
+  it('keeps OpenRouter text only for voice capture', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      expect(String(init?.body)).not.toContain('AAAA');
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    });
+
+    await expect(openRouterClient.generate({
+      feature: 'voice_capture', model: 'm', prompt: 'note', audioBase64: 'AAAA', audioMimeType: 'audio/m4a',
+    }, 'key')).resolves.toMatchObject({ text: 'ok' });
   });
 });

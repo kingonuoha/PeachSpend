@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CATEGORY_DELETION_SUPPORT, CATEGORY_COLOR_PALETTE } from './CategoryContracts';
 import type { CategoryPort, CategoryRow } from './CategoryContracts';
-import { CategoryService, slugifyCategoryTitle } from './CategoryService';
+import { CategoryService, slugifyCategoryTitle, uniqueCategoryId } from './CategoryService';
 
 class MemoryCategoryPort implements CategoryPort {
   rows: CategoryRow[] = [];
@@ -58,5 +58,42 @@ describe('category ownership boundaries', () => {
     expect(created).toEqual(['travel']);
     expect(port.addCalls).toEqual(['dining', 'travel']);
     expect(port.rows.find(row => row.id === 'travel')?.color).toBe(CATEGORY_COLOR_PALETTE[1]);
+  });
+});
+
+// Phase 21, Issue 4. Inline creation means a person types a title inside the
+// picker, so a space, an ampersand or a slash must still produce a clean id.
+describe('category slug and id safety', () => {
+  it('turns punctuation and repeated separators into one hyphen and trims the edges', () => {
+    expect(slugifyCategoryTitle('Food & Drink')).toBe('food-drink');
+    expect(slugifyCategoryTitle('  Food   Drink  ')).toBe('food-drink');
+    expect(slugifyCategoryTitle('Health/Beauty')).toBe('health-beauty');
+    expect(slugifyCategoryTitle('Cafe (Work)')).toBe('cafe-work');
+    expect(slugifyCategoryTitle('Rent 2026')).toBe('rent-2026');
+    expect(slugifyCategoryTitle('---')).toBe('');
+  });
+
+  it('rejects a title that has no usable identifier instead of writing it', async () => {
+    const port = new MemoryCategoryPort();
+    await expect(new CategoryService(port).create({ title: '###', iconName: 'tag', color: '#111' }))
+      .resolves.toEqual({ status: 'invalid', field: 'title', reason: 'empty' });
+    expect(port.addCalls).toEqual([]);
+  });
+
+  it('suffixes a taken id with the smallest free number', () => {
+    expect(uniqueCategoryId('food-drink', [])).toBe('food-drink');
+    expect(uniqueCategoryId('food-drink', ['food-drink'])).toBe('food-drink-2');
+    expect(uniqueCategoryId('food-drink', ['food-drink', 'food-drink-2'])).toBe('food-drink-3');
+    expect(uniqueCategoryId('food-drink', new Set(['food-drink', 'food-drink-3']))).toBe('food-drink-2');
+  });
+
+  it('keeps two categories whose titles differ only by punctuation separate', async () => {
+    const port = new MemoryCategoryPort();
+    const service = new CategoryService(port);
+
+    await expect(service.create({ title: 'Food & Drink', iconName: 'tag', color: '#111' })).resolves.toMatchObject({ status: 'saved', category: { id: 'food-drink' } });
+    // The same title is a duplicate, exactly as before, rather than a second slug
+    // that varies by whitespace.
+    await expect(service.create({ title: 'food-drink', iconName: 'tag', color: '#111' })).resolves.toEqual({ status: 'duplicate', id: 'food-drink' });
   });
 });

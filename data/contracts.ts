@@ -58,6 +58,17 @@ export class CaptureValidationError extends Error {
   }
 }
 
+// A transaction date that has no honest reading. Separate from the required-field
+// errors because a date is not a missing field: it is a value that cannot be
+// stored, and the S-08 edit boundary reports it as such.
+export class TransactionDateError extends RangeError {
+  readonly code = 'transaction_date_invalid';
+  constructor() {
+    super('Transaction date must be a finite timestamp');
+    this.name = 'TransactionDateError';
+  }
+}
+
 export type IncomeRequiredField = 'sourceName' | 'amount' | 'currency' | 'category' | 'date';
 
 export class IncomeValidationError extends Error {
@@ -73,18 +84,46 @@ export class IncomeValidationError extends Error {
 // photograph normally carries no store name at all, and refusing that capture
 // would block a save the user can see is correct (BUG-09-17a).
 //
-// Every other source keeps the merchant required. A manual entry is the case
-// where the requirement is real: the user left blank a name that was asked for.
-// A chat action and an imported row keep it too, and both already enforce it at
-// their own boundary before a candidate is built, so this restates that rule
-// rather than relaxing it.
-const MERCHANT_OPTIONAL_SOURCES: readonly CaptureSource[] = ['ocr', 'share', 'auto_capture'];
+// A manual entry belongs here since Phase 21 (Issue 6): Merchant and Note are
+// both optional on the manual forms, so a blank merchant is a deliberate choice
+// the user can see on screen, not a field the app failed to fill. Amount,
+// currency, category and date stay required everywhere.
+//
+// A chat action and an imported row keep the merchant required, and both already
+// enforce it at their own boundary before a candidate is built, so this restates
+// that rule rather than relaxing it.
+const MERCHANT_OPTIONAL_SOURCES: readonly CaptureSource[] = ['ocr', 'share', 'auto_capture', 'manual'];
+
+// Read by the row-level write boundary too, so a manual expense saved as a plain
+// `Expense` (recurring catch-up, edit, import) follows the same merchant rule as
+// a captured candidate.
+export function isMerchantOptionalSource(source: string | null | undefined): boolean {
+  return MERCHANT_OPTIONAL_SOURCES.includes(source as CaptureSource);
+}
 
 export function assertValidCaptureCandidate(candidate: CaptureCandidate): void {
-  if (!MERCHANT_OPTIONAL_SOURCES.includes(candidate.source) && !candidate.merchant.trim()) throw new CaptureValidationError('merchant');
+  if (!isMerchantOptionalSource(candidate.source) && !candidate.merchant.trim()) throw new CaptureValidationError('merchant');
   if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new CaptureValidationError('amount');
   if (!candidate.currency.trim()) throw new CaptureValidationError('currency');
   if (!candidate.category.trim()) throw new CaptureValidationError('category');
+}
+
+// Income sources where an empty source name is a deliberate omission. Only the
+// manual form offers it: an imported row, a chat action and a bank detection all
+// carry a name from the source, so a blank one there is a parse failure and stays
+// refused. Both the service boundary and the repository write call this one rule.
+const INCOME_SOURCE_OPTIONAL_SOURCES: readonly CaptureSource[] = ['manual'];
+
+export function isIncomeSourceOptional(source: string | null | undefined): boolean {
+  return INCOME_SOURCE_OPTIONAL_SOURCES.includes(source as CaptureSource);
+}
+
+export function assertValidIncomeCandidate(candidate: IncomeCandidate): void {
+  if (!isIncomeSourceOptional(candidate.source) && !candidate.sourceName.trim()) throw new IncomeValidationError('sourceName');
+  if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new IncomeValidationError('amount');
+  if (!candidate.currency.trim()) throw new IncomeValidationError('currency');
+  if (!candidate.category.trim()) throw new IncomeValidationError('category');
+  if (!Number.isFinite(candidate.date)) throw new IncomeValidationError('date');
 }
 
 export type DuplicateMatch =

@@ -57,6 +57,9 @@ export const geminiClient: AiProviderClient = {
     requireKey(apiKey, 'gemini');
     const parts: Record<string, unknown>[] = [{ text: request.prompt }];
     if (request.imageBase64) parts.push({ inline_data: { mime_type: 'image/jpeg', data: request.imageBase64 } });
+    // Transient voice input. The audio is attached to this request only and is
+    // never stored, logged, or echoed in an error.
+    if (request.audioBase64) parts.push({ inline_data: { mime_type: request.audioMimeType || 'audio/m4a', data: request.audioBase64 } });
     const data = await requestJson(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(request.model)}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey }, body: JSON.stringify({ contents: [{ role: 'user', parts }] }) }, 'gemini', request.signal) as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
     const text = data.candidates?.[0]?.content?.parts?.map(part => part.text || '').join('').trim();
     if (!text) throw new AiError('invalid_response', 'gemini', 'Gemini returned no content');

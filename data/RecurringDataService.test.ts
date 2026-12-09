@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { RecurringTemplate } from '../types/database';
 import type { RecurringDraft, RecurringInsert, RecurringPort, RecurringUpdate } from './RecurringContracts';
-import { RecurringDataService, buildRecurringInsert, computeNextDueDate, parseRecurrenceDays } from './RecurringDataService';
+import { RecurringDataService, buildRecurringInsert, computeNextDueDate, computeNextDueDatePreview, parseRecurrenceDays } from './RecurringDataService';
 
 class MemoryRecurringPort implements RecurringPort {
   rows: RecurringTemplate[] = [];
@@ -32,6 +32,43 @@ describe('next due computation', () => {
     const next = computeNextDueDate('custom', [1], anchor); // Monday
     expect(new Date(next).getDay()).toBe(1);
     expect(parseRecurrenceDays('[1,9,"x",1,-2]')).toEqual([1]);
+  });
+});
+
+// Phase 21, Issue 5. The Repeats control renders the next due date before saving,
+// so the preview must be the persisted rule rather than a second implementation.
+describe('next due preview', () => {
+  const thursday = new Date(2026, 0, 1, 15, 30).getTime();
+
+  it('matches the persisted rule for daily, weekly and monthly', () => {
+    expect(computeNextDueDatePreview('daily', thursday)).toBe(computeNextDueDate('daily', [], thursday));
+    expect(computeNextDueDatePreview('weekly', thursday)).toBe(computeNextDueDate('weekly', [], thursday));
+    expect(computeNextDueDatePreview('monthly', thursday)).toBe(computeNextDueDate('monthly', [], thursday));
+    expect(new Date(computeNextDueDatePreview('daily', thursday) as number).getDate()).toBe(2);
+    expect(new Date(computeNextDueDatePreview('weekly', thursday) as number).getDate()).toBe(8);
+    expect(new Date(computeNextDueDatePreview('monthly', thursday) as number).getMonth()).toBe(1);
+  });
+
+  it('returns null for a custom schedule with no weekday selected', () => {
+    expect(computeNextDueDatePreview('custom', thursday)).toBeNull();
+    expect(computeNextDueDatePreview('custom', thursday, [])).toBeNull();
+  });
+
+  it('handles a single weekday, several weekdays and a wrap-around week', () => {
+    // Anchor is a Thursday, so a single Monday is four days away.
+    expect(new Date(computeNextDueDatePreview('custom', thursday, [1]) as number).getDate()).toBe(5);
+    // Several weekdays: the nearest of them wins, Sunday before Wednesday.
+    const anchorSaturday = new Date(2026, 0, 3, 9).getTime();
+    const multi = computeNextDueDatePreview('custom', anchorSaturday, [0, 3]) as number;
+    expect(new Date(multi).getDay()).toBe(0);
+    expect(new Date(multi).getDate()).toBe(4);
+    // The same weekday as the anchor moves forward a full week, never to today.
+    const sameDay = computeNextDueDatePreview('custom', thursday, [4]) as number;
+    expect(new Date(sameDay).getDay()).toBe(4);
+    expect(new Date(sameDay).getDate()).toBe(8);
+    // Wrap-around: a Friday anchor with only Monday selected crosses the weekend.
+    const friday = new Date(2026, 0, 2, 9).getTime();
+    expect(new Date(computeNextDueDatePreview('custom', friday, [1]) as number).getDate()).toBe(5);
   });
 });
 

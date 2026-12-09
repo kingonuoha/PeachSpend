@@ -24,10 +24,49 @@ function source(expenses: Expense[], incomes: Income[] = [], settings: Record<st
 }
 
 describe('recap period and copy primitives', () => {
-  it('resolves weekly as a trailing seven days and monthly as the calendar month', () => {
+  it('resolves the legacy weekly and monthly aliases to real calendar windows', () => {
     const now = new Date(2026, 8, 16, 12).getTime();
-    expect(resolveRecapPeriod('weekly', now)).toEqual({ start: new Date(2026, 8, 10).getTime(), end: now });
+    // weekly is the calendar week that contains now, Monday through Sunday, not a
+    // trailing seven days: the same boundary Insights and chat answers use.
+    expect(resolveRecapPeriod('weekly', now)).toEqual({
+      start: new Date(2026, 8, 14).getTime(),
+      end: new Date(2026, 8, 20, 23, 59, 59, 999).getTime(),
+    });
     expect(resolveRecapPeriod('monthly', now)).toEqual({ start: new Date(2026, 8, 1).getTime(), end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime() });
+  });
+
+  it('resolves every one of the eight durations, including year rollover', () => {
+    const now = new Date(2026, 8, 16, 12).getTime();
+    expect(resolveRecapPeriod({ timeframe: 'week' }, now)).toEqual(resolveRecapPeriod('weekly', now));
+    expect(resolveRecapPeriod({ timeframe: 'last_week' }, now)).toEqual({
+      start: new Date(2026, 8, 7).getTime(),
+      end: new Date(2026, 8, 13, 23, 59, 59, 999).getTime(),
+    });
+    expect(resolveRecapPeriod({ timeframe: 'month' }, now)).toEqual(resolveRecapPeriod('monthly', now));
+    expect(resolveRecapPeriod({ timeframe: 'last_month' }, now)).toEqual({
+      start: new Date(2026, 7, 1).getTime(),
+      end: new Date(2026, 7, 31, 23, 59, 59, 999).getTime(),
+    });
+    expect(resolveRecapPeriod({ timeframe: 'this_quarter' }, now)).toEqual({
+      start: new Date(2026, 6, 1).getTime(),
+      end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime(),
+    });
+    expect(resolveRecapPeriod({ timeframe: 'last_quarter' }, now)).toEqual({
+      start: new Date(2026, 3, 1).getTime(),
+      end: new Date(2026, 5, 30, 23, 59, 59, 999).getTime(),
+    });
+
+    // January minus one month is December of the previous year, and Q1 minus one
+    // quarter is Q4 of the previous year.
+    const january = new Date(2026, 0, 15, 12).getTime();
+    expect(resolveRecapPeriod({ timeframe: 'last_month' }, january)).toEqual({
+      start: new Date(2025, 11, 1).getTime(),
+      end: new Date(2025, 11, 31, 23, 59, 59, 999).getTime(),
+    });
+    expect(resolveRecapPeriod({ timeframe: 'last_quarter' }, january)).toEqual({
+      start: new Date(2025, 9, 1).getTime(),
+      end: new Date(2025, 11, 31, 23, 59, 59, 999).getTime(),
+    });
   });
 
   it('keeps comparative copy neutral, with no failure or guilt statement', () => {
@@ -75,6 +114,62 @@ describe('recap series (D7 supporting chart)', () => {
   it('returns an empty series for no spend or a single populated bucket instead of fake zero bars', () => {
     expect(buildRecapSeries('weekly', week, [], 'CAD', null)).toEqual([]);
     expect(buildRecapSeries('weekly', week, [expense('solo', 20, new Date(2026, 8, 14, 12).getTime())], 'CAD', null)).toEqual([]);
+  });
+
+  it('keeps seven day buckets for last week and hides the chart on a single populated day', () => {
+    const lastWeek: HomePeriod = { start: new Date(2026, 8, 7).getTime(), end: new Date(2026, 8, 13, 23, 59, 59, 999).getTime() };
+    const series = buildRecapSeries({ timeframe: 'last_week' }, lastWeek, [
+      expense('mon', 10, new Date(2026, 8, 7, 12).getTime()),
+      expense('sun', 30, new Date(2026, 8, 13, 12).getTime()),
+    ], 'CAD', null);
+
+    expect(series.map(point => point.label)).toEqual(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+    expect(series.map(point => point.value)).toEqual([10, 0, 0, 0, 0, 0, 30]);
+    expect(series.find(point => point.isPeak)?.label).toBe('Sun');
+
+    expect(buildRecapSeries({ timeframe: 'last_week' }, lastWeek, [
+      expense('only', 10, new Date(2026, 8, 9, 12).getTime()),
+    ], 'CAD', null)).toEqual([]);
+  });
+
+  it('builds three calendar month buckets for a quarter', () => {
+    const quarter: HomePeriod = { start: new Date(2026, 6, 1).getTime(), end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime() };
+    const series = buildRecapSeries({ timeframe: 'this_quarter' }, quarter, [
+      expense('jul', 10, new Date(2026, 6, 4, 12).getTime()),
+      expense('sep', 60, new Date(2026, 8, 4, 12).getTime()),
+    ], 'CAD', null);
+
+    expect(series.map(point => point.label)).toEqual(['Jul', 'Aug', 'Sep']);
+    expect(series.map(point => point.value)).toEqual([10, 0, 60]);
+    expect(series.find(point => point.isPeak)?.label).toBe('Sep');
+  });
+
+  it('adapts the bucket size to the span of an all-time or custom range', () => {
+    const shortRange: HomePeriod = { start: new Date(2026, 8, 1).getTime(), end: new Date(2026, 8, 10, 23, 59, 59, 999).getTime() };
+    const shortSeries = buildRecapSeries({ timeframe: 'custom', customStart: shortRange.start, customEnd: shortRange.end }, shortRange, [
+      expense('a', 10, new Date(2026, 8, 1, 12).getTime()),
+      expense('b', 20, new Date(2026, 8, 10, 12).getTime()),
+    ], 'CAD', null);
+    expect(shortSeries).toHaveLength(10);
+    expect(shortSeries.map(point => point.label)).toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']);
+
+    const midRange: HomePeriod = { start: new Date(2026, 6, 1).getTime(), end: new Date(2026, 7, 9, 23, 59, 59, 999).getTime() };
+    const midSeries = buildRecapSeries({ timeframe: 'custom', customStart: midRange.start, customEnd: midRange.end }, midRange, [
+      expense('a', 10, new Date(2026, 6, 2, 12).getTime()),
+      expense('b', 20, new Date(2026, 7, 1, 12).getTime()),
+    ], 'CAD', null);
+    expect(midSeries.map(point => point.label)).toEqual(['W1', 'W2', 'W3', 'W4', 'W5', 'W6']);
+
+    const longRange: HomePeriod = { start: new Date(2025, 9, 1).getTime(), end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime() };
+    const longSeries = buildRecapSeries({ timeframe: 'all' }, longRange, [
+      expense('a', 10, new Date(2025, 9, 2, 12).getTime()),
+      expense('b', 20, new Date(2026, 8, 2, 12).getTime()),
+    ], 'CAD', null);
+    expect(longSeries).toHaveLength(12);
+    // A range crossing a year boundary labels each month with its year, so the two
+    // Octobers in the window are never indistinguishable.
+    expect(longSeries[0].label).toBe('Oct 25');
+    expect(longSeries[11].label).toBe('Sep 26');
   });
 
   it('normalizes mixed-currency buckets through the shared layer', () => {
@@ -134,5 +229,26 @@ describe('RecapDataService', () => {
     const failureSource: SpendingRecapDataSource = { ...source([]), getExpenses: vi.fn(async () => { throw new Error('db'); }) };
     const failure = await new RecapDataService(failureSource).getRecap('weekly');
     expect(failure).toMatchObject({ state: 'failure', snapshot: null, errorCode: 'failure' });
+  });
+
+  it('reports the selected duration next to the legacy cadence it maps onto', async () => {
+    const now = new Date(2026, 8, 16, 12).getTime();
+    const expenses = [
+      expense('jul', 10, new Date(2026, 6, 4, 12).getTime()),
+      expense('aug', 20, new Date(2026, 7, 4, 12).getTime()),
+    ];
+    const service = new RecapDataService(source(expenses, [], { currency: 'CAD' }));
+
+    const quarter = await service.getRecap({ timeframe: 'this_quarter' }, now);
+    expect(quarter.snapshot).toMatchObject({ timeframe: 'this_quarter', cadence: 'monthly' });
+    expect(quarter.snapshot?.period).toEqual({ start: new Date(2026, 6, 1).getTime(), end: new Date(2026, 8, 30, 23, 59, 59, 999).getTime() });
+    expect(quarter.snapshot?.series.map(point => point.label)).toEqual(['Jul', 'Aug', 'Sep']);
+
+    const legacyWeek = await new RecapDataService(source([
+      expense('mon', 10, new Date(2026, 8, 14, 12).getTime()),
+      expense('tue', 20, new Date(2026, 8, 15, 12).getTime()),
+    ], [], { currency: 'CAD' })).getRecap('weekly', now);
+    expect(legacyWeek.snapshot).toMatchObject({ timeframe: 'week', cadence: 'weekly' });
+    expect(legacyWeek.snapshot?.period).toEqual(resolveRecapPeriod('weekly', now));
   });
 });

@@ -9,8 +9,10 @@ import {
   isAiOperationBusy,
   loadingAiOperation,
   normalizeAiError,
+  OFFLINE_POLICY,
   successAiOperation,
   type AiErrorCode,
+  type AiFeature,
   type AiMessageContext,
 } from './contracts';
 
@@ -46,6 +48,19 @@ describe('AI capture boundaries', () => {
     expect(getReceiptOcrAvailability(false, true)).toBe('offline');
     expect(getReceiptOcrAvailability(true, false)).toBe('missing_key');
     expect(getReceiptOcrAvailability(true, true)).toBe('ready');
+  });
+
+  // Phase 21, Issue 11. Every AI feature states what happens offline. Voice capture
+  // joins chat, narrative insight and semantic search on the local fallback path,
+  // because its deterministic transcript parser is always available.
+  it('states an offline decision for every feature, including voice capture', () => {
+    expect(OFFLINE_POLICY.voice_capture).toBe('local_fallback');
+    expect(OFFLINE_POLICY.receipt_ocr).toBe('visible_failure');
+    expect(OFFLINE_POLICY.auto_capture).toBe('queue_on_reconnect');
+    const decisions = ['visible_failure', 'local_fallback', 'queue_on_reconnect'];
+    for (const feature of Object.keys(OFFLINE_POLICY) as AiFeature[]) {
+      expect(decisions).toContain(OFFLINE_POLICY[feature]);
+    }
   });
 
   it('normalizes timeout and illegible receipt errors without provider bodies', () => {

@@ -51,8 +51,8 @@ describe('insight digest cache key', () => {
   });
 
   it('changes when the timeframe changes', () => {
-    const keys = (['week', 'month', 'all', 'custom'] as InsightTimeframe[]).map(timeframe =>
-      buildInsightDigestKey(snapshot(), timeframe));
+    const timeframes: InsightTimeframe[] = ['week', 'last_week', 'month', 'last_month', 'this_quarter', 'last_quarter', 'all', 'custom'];
+    const keys = timeframes.map(timeframe => buildInsightDigestKey(snapshot(), timeframe));
     expect(new Set(keys).size).toBe(keys.length);
   });
 
@@ -153,6 +153,19 @@ describe('insight digest cache resolution', () => {
     expect(cache.size).toBe(0);
     expect(cache.read(snapshot(), 'week', CONTEXT)).toMatchObject({ status: 'unavailable', text: null, localText: LOCAL_TEXT });
     expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps one reusable entry for each of the eight durations', async () => {
+    const load = vi.fn(async () => available('AI text.'));
+    const cache = createInsightDigestCache(load);
+    const timeframes: InsightTimeframe[] = ['week', 'last_week', 'month', 'last_month', 'this_quarter', 'last_quarter', 'all', 'custom'];
+
+    for (const timeframe of timeframes) await cache.generate(snapshot(), timeframe, CONTEXT);
+
+    expect(cache.size).toBe(timeframes.length);
+    for (const timeframe of timeframes) expect(cache.read(snapshot(), timeframe, CONTEXT)).toEqual(available('AI text.'));
+    // Every hit above came from the cache, so the loader ran exactly once per duration.
+    expect(load).toHaveBeenCalledTimes(timeframes.length);
   });
 });
 

@@ -158,13 +158,32 @@ describe('BUG-09-17a, a merchantless capture at the save boundary', () => {
     expect(save.mock.calls[0][0].merchant).toBe('');
   });
 
-  it('still refuses a manual entry that has no merchant', async () => {
+  // Phase 21, Issue 6 supersedes the rule this test used to pin: Merchant is now
+  // optional on the manual forms, so a blank one is a real value the user chose and
+  // the draft is saved rather than blocked. Chat and import keep it required.
+  it('saves a manual entry that has no merchant', async () => {
+    const repo = repository();
+    const merchantless: CaptureCandidate = { ...expense, merchant: '' };
+
+    await expect(resolveExpenseSave(repo, merchantless)).resolves.toMatchObject({ status: 'saved' });
+    expect(repo.save).toHaveBeenCalledWith(merchantless, true);
+  });
+
+  it('saves a manual income that has no source name', async () => {
+    const repo = repository();
+    const sourceless: IncomeCandidate = { ...income, sourceName: '' };
+
+    await expect(resolveIncomeSave(repo, sourceless)).resolves.toMatchObject({ status: 'saved' });
+    expect(repo.saveIncome).toHaveBeenCalledWith(sourceless, true);
+  });
+
+  it('still refuses a blank source name for an income that came from a detection or an import', async () => {
     const repo = repository();
 
-    await expect(resolveExpenseSave(repo, { ...expense, merchant: '' })).rejects.toMatchObject({ name: 'CaptureValidationError', field: 'merchant' });
+    await expect(resolveIncomeSave(repo, { ...income, sourceName: '', source: 'auto_capture' })).rejects.toMatchObject({ field: 'sourceName' });
+    await expect(resolveIncomeSave(repo, { ...income, sourceName: '', source: 'import' })).rejects.toMatchObject({ field: 'sourceName' });
 
-    expect(repo.save).not.toHaveBeenCalled();
-    expect(repo.findDuplicate).not.toHaveBeenCalled();
+    expect(repo.saveIncome).not.toHaveBeenCalled();
   });
 
   it('still requires a merchant for a chat action and an imported row', async () => {

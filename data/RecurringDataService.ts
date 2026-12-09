@@ -59,6 +59,21 @@ export function computeNextDueDate(
   return base.getTime() + DAY_MS;
 }
 
+// The value the schedule control renders live. It delegates to the persisted rule
+// above rather than repeating the arithmetic, so the date a person sees before
+// saving is the date that is stored. A custom schedule with no weekday selected
+// has no next occurrence yet, which is a real answer and not an error, so the
+// preview reports null and the control keeps its validation message.
+export function computeNextDueDatePreview(
+  interval: RecurrenceInterval,
+  anchorDateMs: number,
+  recurrenceDays?: number[],
+): number | null {
+  const days = parseRecurrenceDays(recurrenceDays ?? []);
+  if (interval === 'custom' && days.length === 0) return null;
+  return computeNextDueDate(interval, days, anchorDateMs);
+}
+
 export interface RecurringInsertInput {
   id: string;
   merchant: string;

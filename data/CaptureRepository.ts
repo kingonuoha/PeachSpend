@@ -2,8 +2,8 @@ import type * as SQLite from 'expo-sqlite';
 import { v4 as uuid } from 'uuid';
 import type { Expense, Income } from '../types/database';
 import { resolveCurrency } from '../utils/currency';
-import { assertValidCaptureCandidate, IncomeValidationError, type BatchDuplicateMatch, type CaptureCandidate, type CaptureEventInput, type CaptureEventQuery, type CaptureEventRead, type CaptureRepository, type CaptureSource, type DuplicateMatch, type IncomeCandidate, type QueuedCapture, type RecurringTemplateHandoff } from './contracts';
-import { buildRecurringInsert, normalizeInterval, parseRecurrenceDays } from './RecurringDataService';
+import { assertValidCaptureCandidate, assertValidIncomeCandidate, type BatchDuplicateMatch, type CaptureCandidate, type CaptureEventInput, type CaptureEventQuery, type CaptureEventRead, type CaptureRepository, type CaptureSource, type DuplicateMatch, type IncomeCandidate, type QueuedCapture, type RecurringTemplateHandoff } from './contracts';
+import { buildRecurringInsert, computeNextDueDate, normalizeInterval, parseRecurrenceDays } from './RecurringDataService';
 import type { RecurrenceInterval } from './RecurringContracts';
 
 const keyFor = (merchant: string) => merchant.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
@@ -20,6 +20,10 @@ const keyFor = (merchant: string) => merchant.trim().toLocaleLowerCase().replace
 // hold an item name for every merchantless source, and a match on it would
 // surface a duplicate prompt whose existing record has an empty merchant.
 const hasDuplicateIdentity = (candidate: Pick<CaptureCandidate, 'merchant'>): boolean => candidate.merchant.trim().length > 0;
+// The same rule for income. An unnamed manual income row has no identity to
+// compare, so it is never matched on amount alone: two unrelated unnamed credits
+// of the same amount on the same day are separate records, not duplicates.
+const hasIncomeDuplicateIdentity = (candidate: Pick<IncomeCandidate, 'sourceName'>): boolean => candidate.sourceName.trim().length > 0;
 const QUEUE_RETENTION_MS = 7 * 86400000;
 const DUPLICATE_WINDOW_MS = 86400000;
 // FR-22.3 scopes the Diagnostic Activity log to a recent window rather than an
@@ -106,15 +110,14 @@ export class SqliteCaptureRepository implements CaptureRepository {
   }
 
   async findIncomeDuplicate(candidate: Pick<IncomeCandidate, 'sourceName' | 'amount' | 'date'>): Promise<DuplicateMatch | null> {
+    if (!hasIncomeDuplicateIdentity(candidate)) return null;
     const row = await this.db.getFirstAsync<Income>('SELECT * FROM income WHERE LOWER(TRIM(source)) = LOWER(TRIM(?)) AND amount = ? AND date BETWEEN ? AND ? LIMIT 1', [candidate.sourceName, candidate.amount, candidate.date - DUPLICATE_WINDOW_MS, candidate.date + DUPLICATE_WINDOW_MS]);
     return row ? { existing: row, reason: 'source_amount_24h' } : null;
   }
 
   async saveIncome(candidate: IncomeCandidate, allowDuplicate = false): Promise<Income> {
-    if (!candidate.sourceName.trim()) throw new IncomeValidationError('sourceName');
-    if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new IncomeValidationError('amount');
+    assertValidIncomeCandidate(candidate);
     const currency = resolveCurrency(candidate.currency, await this.getUserCurrency());
-    if (!Number.isFinite(candidate.date)) throw new IncomeValidationError('date');
     if (!allowDuplicate && await this.findIncomeDuplicate(candidate)) throw new Error('duplicate');
     const category = candidate.category.trim();
     const income: Income = { id: uuid(), source: candidate.sourceName, amount: candidate.amount, currency, category, note: candidate.note, is_recurring: candidate.isRecurring ? 1 : 0, date: candidate.date, created_at: Date.now() };
@@ -140,9 +143,10 @@ export class SqliteCaptureRepository implements CaptureRepository {
       createFromCapture: async candidate => {
         const isIncome = 'sourceName' in candidate;
         const merchant = isIncome ? candidate.sourceName : candidate.merchant;
-        const interval = (candidate.recurrenceInterval as RecurrenceInterval) ?? 'monthly';
+        const interval = normalizeInterval((candidate.recurrenceInterval as RecurrenceInterval) ?? 'monthly');
         const currency = resolveCurrency(candidate.currency, await this.getUserCurrency());
         const id = uuid();
+        const days = parseRecurrenceDays(candidate.recurrenceDays ?? null);
         // Same field normalization as the S-15/Repeats boundary, so the capture
         // shortcut cannot write a divergent recurring template.
         const insert = buildRecurringInsert({
@@ -152,10 +156,14 @@ export class SqliteCaptureRepository implements CaptureRepository {
           currency,
           category: candidate.category?.trim() || 'other',
           note: candidate.note,
-          interval: normalizeInterval(interval),
-          recurrenceDays: parseRecurrenceDays(candidate.recurrenceDays ?? null),
+          interval,
+          recurrenceDays: days,
           type: isIncome ? 'income' : 'expense',
-          nextDueDate: candidate.date,
+          // The anchor is the transaction date the user just saved, so the first
+          // automatic instance is the next occurrence after it, not the row they
+          // already recorded. Computing it here is what keeps the persisted
+          // next_due_date identical to the preview the schedule control shows.
+          nextDueDate: computeNextDueDate(interval, days, candidate.date),
           now: Date.now(),
         });
         await this.db.runAsync(

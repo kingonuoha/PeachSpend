@@ -7,13 +7,15 @@ import { CURRENT_SCHEMA_VERSION, readContinuitySchema, runV1ExportMigration } fr
 import type { ContinuityContract, ContinuityDetection, ContinuityFileInput, ContinuityImportPort, ContinuityMigrationResult, ContinuityRowMatch, ContinuitySchemaPort, ContinuitySchemaState } from '../data/ContinuityContracts';
 import { deleteSecret, getSecret, isSecretSettingKey, migrateLegacySecrets, setSecret, SECRET_SETTING_KEYS, type SecretSettingKey } from '../data/secrets';
 import { SqliteCaptureRepository } from '../data/CaptureRepository';
-import { CaptureValidationError, type AutoCapturePermission, type AutoCaptureSettings, type CaptureCandidate, type CaptureEventInput, type CaptureEventQuery, type CaptureRepository, type CaptureSource, type IncomeCandidate, type OnboardingSettings, type OnboardingSettingsStore, type RecurringTemplateHandoff } from '../data/contracts';
+import { CaptureValidationError, TransactionDateError, isMerchantOptionalSource, type AutoCapturePermission, type AutoCaptureSettings, type CaptureCandidate, type CaptureEventInput, type CaptureEventQuery, type CaptureRepository, type CaptureSource, type IncomeCandidate, type OnboardingSettings, type OnboardingSettingsStore, type RecurringTemplateHandoff } from '../data/contracts';
 import { deleteOwnedReceiptImage, isOwnedReceiptImage } from '../utils/ownedReceiptImage';
 import { formatCurrency, resolveCurrency } from '../utils/currency';
+import { clampTransactionDate } from '../utils/transactionDate';
 import { CurrencyConversionError, executeBulkCurrencyConversion, isExportableExpense, parseStoredBudget, toStoredBudget } from '../data/SettingsContracts';
 import { parseMoneyAmount, type MoneyParse } from '../data/moneyInput';
 import { parseImportDate } from '../data/dateInput';
-import { CategoryService } from '../data/CategoryService';
+import { CategoryService, slugifyCategoryTitle, uniqueCategoryId } from '../data/CategoryService';
+import { rankMerchantHistory } from '../data/merchantHistory';
 import { computeNextDueDate, normalizeInterval, parseRecurrenceDays } from '../data/RecurringDataService';
 import { CLEAR_ALL_DATA_MEDIA_SCOPE, RESET_APP_MEDIA_SCOPE } from '../data/MediaErasure';
 import { eraseOwnedMediaForScope } from './MediaErasureService';
@@ -479,7 +481,13 @@ class DatabaseService implements OnboardingSettingsStore, ContinuityContract {
 
   async saveExpense(expense: Expense) {
     const db = await this.getDb();
-    if (!expense.merchant?.trim()) throw new CaptureValidationError('merchant');
+    // Phase 21, Issue 6: a manual entry may have no merchant. The rule lives in
+    // contracts.ts so this row-level writer and the capture boundary agree. A
+    // recurring catch-up row is also allowed to carry the blank name its template
+    // was created with, otherwise a schedule with no merchant would fail silently
+    // every time it fires.
+    const merchantRequired = !isMerchantOptionalSource(expense.source) && expense.is_recurring !== 1;
+    if (merchantRequired && !expense.merchant?.trim()) throw new CaptureValidationError('merchant');
     if (!Number.isFinite(expense.amount) || expense.amount <= 0) throw new CaptureValidationError('amount');
     const currency = resolveCurrency(expense.currency, await this.getSetting('currency'));
     if (!expense.category?.trim()) throw new CaptureValidationError('category');
@@ -573,6 +581,20 @@ class DatabaseService implements OnboardingSettingsStore, ContinuityContract {
     markDataChanged('ledger');
   }
 
+  // Phase 21, Issue 7. The one write boundary for correcting a transaction date
+  // from S-08. A date beyond the clock-skew tolerance is clamped back to now,
+  // because a completed transaction cannot start in the future. A non-finite value
+  // has no honest reading, so it is refused with a typed error instead of being
+  // stored or silently replaced with today. The write publishes ledger freshness so
+  // every period view re-reads instead of keeping the old date.
+  async updateExpenseDate(id: string, date: number): Promise<void> {
+    const safeDate = clampTransactionDate(date);
+    if (safeDate === null) throw new TransactionDateError();
+    const db = await this.getDb();
+    await db.runAsync('UPDATE expenses SET date = ? WHERE id = ?', [safeDate, id]);
+    markDataChanged('ledger');
+  }
+
   async getExpensesByCategory(): Promise<{ category: string; total: number }[]> {
     const db = await this.getDb();
     return await db.getAllAsync<{ category: string; total: number }>(
@@ -624,12 +646,21 @@ class DatabaseService implements OnboardingSettingsStore, ContinuityContract {
     );
   }
 
-  async addCategory(title: string, icon: string, color: string) {
+  // Phase 21, Issue 4. Inline category creation writes through the one category
+  // writer. The identifier comes from the shared slug rule, an empty slug is
+  // refused instead of producing a row with no usable id, and a slug that is
+  // already taken gets a numeric suffix instead of a primary-key failure that the
+  // picker would have to explain.
+  async addCategory(title: string, icon: string, color: string): Promise<string> {
     const db = await this.getDb();
-    const id = title.toLowerCase().replace(/\s+/g, '-');
+    const trimmed = title.trim();
+    const baseId = slugifyCategoryTitle(trimmed);
+    if (!baseId) throw new CaptureValidationError('category');
+    const rows = await db.getAllAsync<{ id: string }>('SELECT id FROM categories');
+    const id = uniqueCategoryId(baseId, rows.map(row => row.id));
     await db.runAsync(
       'INSERT INTO categories (id, title, icon_name, color, is_default) VALUES (?, ?, ?, ?, 0)',
-      [id, title, icon, color]
+      [id, trimmed, icon, color]
     );
     markDataChanged('ledger');
     return id;
@@ -1644,6 +1675,27 @@ class DatabaseService implements OnboardingSettingsStore, ContinuityContract {
       'SELECT * FROM expenses WHERE LOWER(merchant) LIKE LOWER(?) ORDER BY date DESC LIMIT ?',
       [`%${merchant}%`, limit]
     );
+  }
+
+  // Phase 21, Issue 6. Historical store names for the merchant dropdown. One
+  // narrow read of the two columns the ranking needs; the ordering rule itself is
+  // a pure function with its own tests, so it is not hidden inside SQL, where
+  // SQLite's bare-column behaviour would make the surviving spelling arbitrary.
+  async getDistinctMerchants(limit?: number): Promise<string[]> {
+    const db = await this.getDb();
+    const rows = await db.getAllAsync<{ name: string; date: number }>(
+      'SELECT TRIM(merchant) AS name, date FROM expenses WHERE merchant IS NOT NULL AND TRIM(merchant) <> \'\''
+    );
+    return rankMerchantHistory(rows, limit);
+  }
+
+  // The same read for income, so the income source field offers history too.
+  async getDistinctIncomeSources(limit?: number): Promise<string[]> {
+    const db = await this.getDb();
+    const rows = await db.getAllAsync<{ name: string; date: number }>(
+      'SELECT TRIM(source) AS name, date FROM income WHERE source IS NOT NULL AND TRIM(source) <> \'\''
+    );
+    return rankMerchantHistory(rows, limit);
   }
 
   // F-09, F-10. The newest rows regardless of period, served by idx_expenses_date and

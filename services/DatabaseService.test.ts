@@ -1966,3 +1966,112 @@ describe('DatabaseService suggested monthly budget (D6)', () => {
     await expect(databaseService.getSuggestedMonthlyBudget()).resolves.toBeNull();
   });
 });
+
+// Phase 21, Issues 4, 6 and 7. The inline-creation flow, the merchant history
+// dropdown and the S-08 date edit all read and write through these boundaries.
+describe('DatabaseService merchant and income source history', () => {
+  it('ranks historical merchants through the shared ranking rule', async () => {
+    database.getAllAsync.mockResolvedValueOnce([
+      { name: 'Cafe', date: 300 },
+      { name: 'Market', date: 100 },
+      { name: 'cafe', date: 200 },
+    ]);
+
+    await expect(databaseService.getDistinctMerchants()).resolves.toEqual(['Cafe', 'Market']);
+
+    const [sql] = database.getAllAsync.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('TRIM(merchant)');
+    expect(sql).toContain('FROM expenses');
+    // The read carries the two columns the ranking needs, never the whole row.
+    expect(sql).not.toContain('SELECT *');
+  });
+
+  it('reads income sources from the income table with the same rule', async () => {
+    database.getAllAsync.mockResolvedValueOnce([
+      { name: 'Employer', date: 10 },
+      { name: 'employer', date: 20 },
+    ]);
+
+    await expect(databaseService.getDistinctIncomeSources(5)).resolves.toEqual(['employer']);
+
+    const [sql] = database.getAllAsync.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('FROM income');
+    expect(sql).toContain('TRIM(source)');
+  });
+
+  it('applies the requested limit to the ranked list', async () => {
+    database.getAllAsync.mockResolvedValueOnce([
+      { name: 'Alpha', date: 3 },
+      { name: 'Beta', date: 2 },
+      { name: 'Gamma', date: 1 },
+    ]);
+
+    await expect(databaseService.getDistinctMerchants(2)).resolves.toEqual(['Alpha', 'Beta']);
+  });
+});
+
+describe('DatabaseService category id safety', () => {
+  it('slugifies punctuation and stores the trimmed title', async () => {
+    database.getAllAsync.mockResolvedValueOnce([]);
+
+    await expect(databaseService.addCategory('  Food & Drink  ', 'tag', '#111')).resolves.toBe('food-drink');
+
+    expect(database.runAsync).toHaveBeenCalledWith(
+      'INSERT INTO categories (id, title, icon_name, color, is_default) VALUES (?, ?, ?, ?, 0)',
+      ['food-drink', 'Food & Drink', 'tag', '#111']
+    );
+    expect(freshness.markDataChanged).toHaveBeenCalledWith('ledger');
+  });
+
+  it('suffixes an id that is already taken instead of failing the insert', async () => {
+    database.getAllAsync.mockResolvedValueOnce([{ id: 'food-drink' }, { id: 'food-drink-2' }]);
+
+    await expect(databaseService.addCategory('Food & Drink', 'tag', '#111')).resolves.toBe('food-drink-3');
+
+    const insert = database.runAsync.mock.calls.find(([sql]) => typeof sql === 'string' && sql.includes('INSERT INTO categories')) as [string, unknown[]];
+    expect(insert[1][0]).toBe('food-drink-3');
+  });
+
+  it('rejects a title with no usable identifier before SQLite', async () => {
+    database.getAllAsync.mockResolvedValueOnce([]);
+
+    await expect(databaseService.addCategory('   ###   ', 'tag', '#111')).rejects.toMatchObject({
+      name: 'CaptureValidationError', code: 'capture_validation', field: 'category',
+    });
+    expect(database.runAsync).not.toHaveBeenCalled();
+  });
+});
+
+describe('DatabaseService updateExpenseDate', () => {
+  it('writes the corrected date and publishes ledger freshness', async () => {
+    const past = new Date(2020, 0, 5, 9, 15).getTime();
+
+    await databaseService.updateExpenseDate('expense-1', past);
+
+    expect(database.runAsync).toHaveBeenCalledWith('UPDATE expenses SET date = ? WHERE id = ?', [past, 'expense-1']);
+    expect(freshness.markDataChanged).toHaveBeenCalledWith('ledger');
+  });
+
+  it('clamps a future date to now instead of storing it', async () => {
+    vi.useFakeTimers();
+    const now = new Date(2026, 11, 9, 22, 43).getTime();
+    vi.setSystemTime(now);
+    try {
+      const future = new Date(2026, 11, 28, 22, 43).getTime();
+      await databaseService.updateExpenseDate('expense-1', future);
+
+      const [, params] = database.runAsync.mock.calls.at(-1) as [string, unknown[]];
+      expect(params).toEqual([now, 'expense-1']);
+      expect(params[0]).not.toBe(future);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a non-finite date without writing', async () => {
+    await expect(databaseService.updateExpenseDate('expense-1', Number.NaN)).rejects.toMatchObject({
+      name: 'TransactionDateError', code: 'transaction_date_invalid',
+    });
+    expect(database.runAsync).not.toHaveBeenCalled();
+  });
+});
