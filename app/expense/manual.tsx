@@ -688,9 +688,9 @@ export default function ManualEntryScreen() {
                   enabled={isRecurring}
                   onToggle={next => { deactivateAmount(); setRecurring(next); }}
                   interval={recurrenceInterval}
-                  onIntervalChange={setRecurrenceInterval}
+                  onIntervalChange={next => { deactivateAmount(); setRecurrenceInterval(next); }}
                   recurrenceDays={recurrenceDays}
-                  onRecurrenceDaysChange={setRecurrenceDays}
+                  onRecurrenceDaysChange={next => { deactivateAmount(); setRecurrenceDays(next); }}
                   anchorDate={enteredDate.getTime()}
                   title="Repeats"
                   idleSubtitle="Create recurring schedule"

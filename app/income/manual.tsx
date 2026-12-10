@@ -200,7 +200,12 @@ export default function IncomeEntryScreen() {
   const symbol = getCurrencySymbol(selectedCurrency);
   const dateLabel = `${isToday(enteredDate) ? 'Today' : format(enteredDate, 'EEE, MMM d')} · ${format(enteredDate, 'h:mm a')}`;
   const amountUncertain = uncertainFields.has('amount');
-  const sourceUncertain = uncertainFields.has('source') || uncertainFields.has('merchant');
+  // The voice contract names an income source `sourceName`. The param list is lowercased
+  // when it is read above, so the comparison key is `sourcename`; `source` and `merchant`
+  // stay as compatibility reads for drafts produced before that field name settled.
+  const sourceUncertain = uncertainFields.has('sourcename')
+    || uncertainFields.has('source')
+    || uncertainFields.has('merchant');
   const categoryUncertain = uncertainFields.has('category');
   const dateUncertain = uncertainFields.has('date');
 
@@ -594,9 +599,9 @@ export default function IncomeEntryScreen() {
                 enabled={isRecurring}
                 onToggle={next => { deactivateAmount(); setRecurring(next); }}
                 interval={recurrenceInterval}
-                onIntervalChange={setRecurrenceInterval}
+                onIntervalChange={next => { deactivateAmount(); setRecurrenceInterval(next); }}
                 recurrenceDays={recurrenceDays}
-                onRecurrenceDaysChange={setRecurrenceDays}
+                onRecurrenceDaysChange={next => { deactivateAmount(); setRecurrenceDays(next); }}
                 anchorDate={enteredDate.getTime()}
                 title="Recurring Income"
                 idleSubtitle="Same schedule the recurring screen uses"
