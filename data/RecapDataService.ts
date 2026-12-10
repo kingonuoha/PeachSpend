@@ -150,9 +150,17 @@ export function buildRecapSeries(
 
 // Every duration resolves through the same calendar boundary rule as Insights,
 // so the two surfaces can never disagree about what "last month" covers.
-export function resolveRecapPeriod(query: SpendingRecapCadence | SpendingRecapQuery, now: number): HomePeriod {
+// `earliestExpenseDate` anchors the `all` duration on the first real record; it is
+// optional so the legacy `resolveRecapPeriod('weekly', now)` call still works.
+export function resolveRecapPeriod(
+  query: SpendingRecapCadence | SpendingRecapQuery,
+  now: number,
+  earliestExpenseDate?: number,
+): HomePeriod {
   const normalized = normalizeRecapQuery(query);
-  return resolveTimeframePeriod(normalized.timeframe, normalized.customStart, normalized.customEnd, now);
+  return resolveTimeframePeriod(
+    normalized.timeframe, normalized.customStart, normalized.customEnd, now, earliestExpenseDate,
+  );
 }
 
 export function resolvePreviousRecapPeriod(period: HomePeriod): HomePeriod {
@@ -203,7 +211,14 @@ export class RecapDataService {
 
       const normalized = normalizeRecapQuery(query);
       const timeframe = normalized.timeframe;
-      const period = resolveRecapPeriod(normalized, now);
+      // The earliest real record anchors the `all` duration. It is derived from the
+      // expenses already loaded above, so no second database read is added. Without
+      // it `all` falls back to the current month while the headline claims history.
+      const earliest = expenses.reduce<number | undefined>(
+        (min, expense) => (Number.isFinite(expense.date) && (min === undefined || expense.date < min) ? expense.date : min),
+        undefined,
+      );
+      const period = resolveRecapPeriod(normalized, now, earliest);
       const previousPeriod = resolvePreviousTimeframePeriod(timeframe, period);
       const current = expenses.filter(expense => expense.date >= period.start && expense.date <= period.end);
       const previous = expenses.filter(expense => expense.date >= previousPeriod.start && expense.date <= previousPeriod.end);
