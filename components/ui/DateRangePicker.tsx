@@ -74,6 +74,51 @@ export function customRangeBounds(start: Date, end: Date): { start: Date; end: D
   return { start: startOfDay(start), end: endOfDay(end) };
 }
 
+export interface RangeSeedDecision {
+  /** The props key the internal state should now be built from, or null when closed. */
+  nextSeedKey: string | null;
+  /** Whether the caller must rebuild its internal start, end and month from the props. */
+  apply: boolean;
+  start: Date | null;
+  end: Date | null;
+  month: Date;
+}
+
+export function rangeSeedKey(start: Date | null, end: Date | null): string {
+  return `${start ? start.getTime() : 'none'}|${end ? end.getTime() : 'none'}`;
+}
+
+// Phase 21 M2 (Issue 1). The seeded range used to be read once on mount, so a second
+// open kept whatever the previous session picked and the active `customStart` /
+// `customEnd` never reached the calendar.
+//
+// This is the decision, kept pure so it is testable without a renderer: while closed
+// the seed is armed again, and on the opening edge with different props the internal
+// state is rebuilt. Re-opening with the same props also re-seeds, because the seed was
+// disarmed by the close.
+export function resolveRangeSeed(
+  visible: boolean,
+  appliedSeedKey: string | null,
+  initialStart: Date | null,
+  initialEnd: Date | null,
+  now: Date = new Date(),
+): RangeSeedDecision {
+  const key = rangeSeedKey(initialStart, initialEnd);
+  if (!visible) {
+    return { nextSeedKey: null, apply: false, start: initialStart, end: initialEnd, month: initialStart ?? now };
+  }
+  if (appliedSeedKey === key) {
+    return { nextSeedKey: appliedSeedKey, apply: false, start: initialStart, end: initialEnd, month: initialStart ?? now };
+  }
+  return {
+    nextSeedKey: key,
+    apply: true,
+    start: initialStart ?? now,
+    end: initialEnd ?? now,
+    month: initialStart ?? now,
+  };
+}
+
 export function DateRangePicker({ visible, startDate: initialStart, endDate: initialEnd, onApply, onClose }: DateRangePickerProps) {
   const ts = useThemeStyles();
   const reduceMotion = useReduceMotion();
@@ -84,6 +129,22 @@ export function DateRangePicker({ visible, startDate: initialStart, endDate: ini
   const [selecting, setSelecting] = useState<'start' | 'end'>('start');
   const [startDate, setStartDate] = useState<Date | null>(initialStart || new Date());
   const [endDate, setEndDate] = useState<Date | null>(initialEnd || new Date());
+
+  // Re-seeding on the opening edge makes the sheet always show the range the screen
+  // is actually analysing. The decision is a pure function above so it is testable
+  // without a renderer; applying it here is the documented render-phase adjustment
+  // pattern, so the first painted frame is already the seeded one.
+  const [appliedSeedKey, setAppliedSeedKey] = useState<string | null>(null);
+  const seed = resolveRangeSeed(visible, appliedSeedKey, initialStart, initialEnd);
+  if (seed.nextSeedKey !== appliedSeedKey) {
+    setAppliedSeedKey(seed.nextSeedKey);
+    if (seed.apply) {
+      setSelecting('start');
+      setStartDate(seed.start);
+      setEndDate(seed.end);
+      setCurrentMonth(seed.month);
+    }
+  }
 
   // Bounded both ways: never wider than the sheet inset allows, never past a tablet column.
   const calendarWidth = Math.min(windowWidth, CALENDAR_MAX_WIDTH + CALENDAR_HORIZONTAL_INSET) - CALENDAR_HORIZONTAL_INSET;

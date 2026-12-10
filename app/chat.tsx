@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   FlatList,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
   Text,
   TextInput,
@@ -32,12 +35,7 @@ import {
 import Animated, {
   FadeIn,
   FadeInUp,
-  KeyboardState,
-  useAnimatedKeyboard,
-  useAnimatedReaction,
-  useAnimatedStyle,
 } from 'react-native-reanimated';
-import { scheduleOnRN } from 'react-native-worklets';
 import { Colors, Radii, Spacing, Typography, Gradients } from '../constants/tokens';
 import { useThemeStyles } from '../hooks/useThemeStyles';
 import { useReduceMotion } from '../hooks/useReduceMotion';
@@ -869,29 +867,28 @@ export default function ChatScreen() {
   const ts = useThemeStyles();
   const reduceMotion = useReduceMotion();
   const { height: windowHeight } = useWindowDimensions();
-  // Surface 6 keyboard avoidance. Replaces KeyboardAvoidingView with the same padding
-  // math, but measured and applied on the UI thread so the message list tracks the
-  // keyboard without waiting on a JS bridge frame. Applies on both platforms: per the
-  // Reanimated docs, while useAnimatedKeyboard is mounted it disables Android's default
-  // window resize for the whole app, so Android gets no system resize and this padding
-  // is the only keyboard handling. With the keyboard closed the height is 0, so the
-  // resting layout is unchanged. Hooks run unconditionally.
-  const keyboard = useAnimatedKeyboard();
-  const keyboardPaddingStyle = useAnimatedStyle(() => ({
-    paddingBottom: keyboard.height.get(),
-  }));
+  // Surface 6 keyboard avoidance. A plain KeyboardAvoidingView on iOS padding,
+  // with Android left to its own window resize. The Reanimated keyboard hook this
+  // replaces disabled Android's native resize for the whole app while mounted, so
+  // the composer and the list would sit under the keyboard on Android.
+  //
   // DEC-B58: while the keyboard is open the bar sits behind it and cannot be seen, so
   // the composer must not also reserve the bar's height. React state rather than a
   // shared value, because this flips twice per keyboard session and not once per frame,
-  // so it adds no per-frame layout work. A floating iPad keyboard reports CLOSED and
-  // keeps the bar clearance, which is right because it does not cover the bar.
+  // so it adds no per-frame layout work. A floating iPad keyboard never reports a show
+  // event and keeps the bar clearance, which is right because it does not cover the bar.
   const [keyboardOpen, setKeyboardOpen] = useState(false);
-  useAnimatedReaction(
-    () => keyboard.state.get() === KeyboardState.OPENING || keyboard.state.get() === KeyboardState.OPEN,
-    (open) => {
-      scheduleOnRN(setKeyboardOpen, open);
-    },
-  );
+  useEffect(() => {
+    const open = () => setKeyboardOpen(true);
+    const close = () => setKeyboardOpen(false);
+    const subscriptions = [
+      Keyboard.addListener('keyboardWillShow', open),
+      Keyboard.addListener('keyboardDidShow', open),
+      Keyboard.addListener('keyboardWillHide', close),
+      Keyboard.addListener('keyboardDidHide', close),
+    ];
+    return () => subscriptions.forEach(subscription => subscription.remove());
+  }, []);
   // The chat screen renders in two hosts: as the chat tab, where the floating
   // bar is mounted over it, and as a stack route pushed from elsewhere, where it
   // is not. The hook resolves which one this is, so the composer and the provider
@@ -1863,7 +1860,7 @@ export default function ChatScreen() {
         </View>
       </View>
 
-      <Animated.View style={[{ flex: 1 }, keyboardPaddingStyle]}>
+      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         {importMode ? (
           <View style={{ paddingHorizontal: Spacing.s4, paddingTop: Spacing.s3 }}>
             <View style={{ alignSelf: 'center', width: '100%', maxWidth: MAX_CONTENT_WIDTH, flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.s2, padding: Spacing.s3, borderRadius: Radii.md, backgroundColor: ts.raw.purple100, borderWidth: 1, borderColor: ts.border.primary20 }}>
@@ -2043,7 +2040,7 @@ export default function ChatScreen() {
           </ScalePressable>
           </View>
         </View>
-      </Animated.View>
+      </KeyboardAvoidingView>
 
       <AIProcessingOverlay
         visible={isProcessing && processingImage}

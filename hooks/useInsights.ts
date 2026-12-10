@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
-import { geminiClient, openRouterClient } from '../ai/providerClients';
-import type { AiProvider } from '../ai/contracts';
 import { databaseService } from '../services/DatabaseService';
 import { useDataToken } from './useDataFreshness';
+import { resolveAiProviderContext } from './aiProviderContext';
 import {
   InsightDataService,
   dismissInsightDigest,
@@ -73,17 +72,7 @@ const DIGEST_CONTEXT_DOMAINS = ['settings'] as const;
 // injected boundary so both are first-class; the key is read only to pass into
 // the provider client and is never returned or logged.
 async function buildDigestContext(): Promise<InsightDigestContext> {
-  const provider: AiProvider = (await databaseService.getSetting('chat_provider')) === 'openrouter'
-    ? 'openrouter'
-    : 'gemini';
-  const apiKey = provider === 'openrouter'
-    ? await databaseService.getSecret('chat_openrouter_api_key')
-    : await databaseService.getSecret('gemini_api_key');
-  const model = provider === 'openrouter'
-    ? (await databaseService.getSetting('chat_openrouter_model')) || 'openrouter/auto'
-    : 'gemini-2.5-flash';
-  const client = provider === 'openrouter' ? openRouterClient : geminiClient;
-  return { isConnected: true, provider, apiKey, model, client };
+  return resolveAiProviderContext(true);
 }
 
 export function useInsights() {

@@ -3,7 +3,6 @@ import {
   View,
   Text,
   Image,
-  Dimensions,
   StyleSheet,
   useWindowDimensions,
   type LayoutChangeEvent,
@@ -15,14 +14,13 @@ import Animated, {
   withSpring,
   withTiming,
   withDelay,
-  runOnJS,
-  Easing,
 } from 'react-native-reanimated';
+
+import { Motion } from '../../constants/motion';
 import { Colors, LightTheme, Spacing } from '../../constants/tokens';
 
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const LOGO_SIZE = 150;
-const GHOST_LOGO_SIZE = SCREEN_HEIGHT * 1.4;
+const GHOST_LOGO_RATIO = 1.4;
 const CIRCLE_START_SIZE = 120;
 
 // Horizontal gutter between the wordmark block and the window edge, taken from
@@ -31,37 +29,29 @@ const TEXT_BLOCK_GUTTER = Spacing.s6;
 
 // The wordmark and the tagline are brand lockup text, so the OS text scale is
 // capped. 1.2 is the largest cap that keeps the title inside the block at the
-// narrowest supported window. The title is one unbreakable 10 character word and
-// measures 190.7px at scale 1.0, 229.9px at 1.2, 249.4px at 1.3, and 286.1px at
-// 1.5 against 272px of available width at a 320px window with both gutters
-// removed, so 1.2 keeps a margin and 1.5 would overflow.
+// narrowest supported window.
 const TEXT_BLOCK_MAX_FONT_SCALE = 1.2;
 
+// Splash timeline. The wordmark settles first, the accent circle then covers the
+// viewport, and the lockup fades in over it before the splash hands off.
+const LOGO_DELAY_MS = 0;
+const CIRCLE_DELAY_MS = 600;
+const TEXT_DELAY_MS = 1600;
+const HANDOFF_MS = 2400;
+
 // The splash surface is one fixed brand purple in light, dark, and across every
-// theme pack (DEC-B06), so it reads a locked light-theme token rather than a
-// fresh literal (DEC-B05). This fill is the lighter primary container shade: the
-// accent circle below grows to cover the viewport, so the circle, not this fill,
-// is the surface the text is finally read against (DEC-B38).
+// theme pack, so it reads a locked light-theme token rather than a fresh literal.
 const SPLASH_BRAND_PURPLE = LightTheme.primaryContainer;
 const SPLASH_ON_BRAND = Colors.onPrimary;
-
-// The accent circle carries the brand primary, the darker of the two shades
-// (DEC-B38). Because it covers the viewport as it scales it is the settled
-// surface, so it is the fill the tagline contrast is measured against. The two
-// fills keep the same separation DEC-B35 introduced, now read the other way
-// round, so the expanding accent stays visible against the surface. Same token
-// access pattern as the surface above; no new hex. The tagline is full white
-// rather than the 70 percent label treatment, a splash only departure from the
-// design system label rule taken because the tagline is the only text on the
-// screen (DEC-B38).
+// The accent circle carries the brand primary, the darker of the two shades.
+// Because it covers the viewport as it scales it is the settled surface, so it is
+// the fill the tagline contrast is measured against.
 const SPLASH_ACCENT_CIRCLE = LightTheme.primary;
 
 // The block's top edge is pinned at the y a one line tagline occupies, so a
-// wrapped second line grows downward into empty space instead of upward into
-// the mark above it (BUG-09-06). That y is derived from the block's measured
-// height at the running OS text scale; this constant is only the
-// pre-measurement fallback, the title line box plus the tagline margin plus one
-// tagline line box at the base scale.
+// wrapped second line grows downward into empty space instead of upward into the
+// mark above it. That y is derived from the block's measured height at the running
+// OS text scale; this constant is only the pre-measurement fallback.
 const TEXT_BLOCK_DESIGN_HEIGHT = 66;
 
 interface AnimatedSplashScreenProps {
@@ -69,19 +59,18 @@ interface AnimatedSplashScreenProps {
 }
 
 export default function AnimatedSplashScreen({ onFinish }: AnimatedSplashScreenProps) {
-  const { width: windowWidth } = useWindowDimensions();
-  // The block width is derived from the window, never from the text measurement,
-  // so the layout cannot drift when the custom fonts load after the first paint
-  // or when the platform measures letter spaced text differently from the way it
-  // paints it. Clamped at zero so a degenerate window cannot yield a negative
-  // width; at every real window the block is window minus two gutters.
+  // Phase 21 M6 (Issue 10). Dimensions are read per render instead of at module
+  // load, so a rotated launch or a resized window measures what it actually shows.
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  // The block width is derived from the window, never from the text measurement, so
+  // the layout cannot drift when the custom fonts load after the first paint or when
+  // the platform measures letter spaced text differently from the way it paints it.
   const textBlockWidth = Math.max(0, windowWidth - TEXT_BLOCK_GUTTER * 2);
+  const ghostLogoSize = windowHeight * GHOST_LOGO_RATIO;
 
-  // The block's rendered height and the tagline's own line metrics are measured
-  // so its one line height can be recovered at any OS text scale: any wrapped
-  // extra lines are subtracted from the block height. Anchoring the top edge at
-  // that one line height keeps the block in place when the tagline is one line
-  // and lets it grow downward when it is two.
+  // The block's rendered height and the tagline's own line metrics are measured so
+  // its one line height can be recovered at any OS text scale: any wrapped extra
+  // lines are subtracted from the block height.
   const [blockHeight, setBlockHeight] = useState(0);
   const [taglineLineHeight, setTaglineLineHeight] = useState(0);
   const [taglineLineCount, setTaglineLineCount] = useState(1);
@@ -102,10 +91,10 @@ export default function AnimatedSplashScreen({ onFinish }: AnimatedSplashScreenP
     taglineLineCount > 1 ? (taglineLineCount - 1) * taglineLineHeight : 0;
   const oneLineBlockHeight =
     blockHeight > 0 ? blockHeight - wrappedExtraHeight : TEXT_BLOCK_DESIGN_HEIGHT;
-  // bottom: SCREEN_HEIGHT * 0.32 places the block's bottom at 0.68 of the
-  // window; pinning the top there for a one line block reproduces that position
-  // exactly and extends downward once the tagline wraps.
-  const textBlockTop = SCREEN_HEIGHT * 0.68 - oneLineBlockHeight;
+  // bottom: windowHeight * 0.32 places the block's bottom at 0.68 of the window;
+  // pinning the top there for a one line block reproduces that position exactly and
+  // extends downward once the tagline wraps.
+  const textBlockTop = windowHeight * 0.68 - oneLineBlockHeight;
 
   const logoScale = useSharedValue(0);
   const logoTranslateY = useSharedValue(50);
@@ -115,30 +104,32 @@ export default function AnimatedSplashScreen({ onFinish }: AnimatedSplashScreenP
   const textTranslateY = useSharedValue(20);
 
   useEffect(() => {
-    logoScale.value = withSpring(1, { damping: 12, stiffness: 100 });
-    logoTranslateY.value = withSpring(0, { damping: 12, stiffness: 100 });
+    logoScale.value = withDelay(LOGO_DELAY_MS, withSpring(1, Motion.spring.gentle));
+    logoTranslateY.value = withDelay(LOGO_DELAY_MS, withSpring(0, Motion.spring.gentle));
 
     circleScale.value = withDelay(
-      600,
-      withTiming(30, { duration: 1000, easing: Easing.out(Easing.cubic) })
+      CIRCLE_DELAY_MS,
+      withTiming(30, { duration: Motion.duration.splashExpand, easing: Motion.easing.enter }),
     );
     circleOpacity.value = withDelay(
-      600,
-      withTiming(1, { duration: 800 })
+      CIRCLE_DELAY_MS,
+      withTiming(1, { duration: Motion.duration.splash, easing: Motion.easing.enter }),
     );
 
     textOpacity.value = withDelay(
-      1600,
-      withTiming(1, { duration: 600, easing: Easing.out(Easing.cubic) })
+      TEXT_DELAY_MS,
+      withTiming(1, { duration: Motion.duration.splash, easing: Motion.easing.enter }),
     );
     textTranslateY.value = withDelay(
-      1600,
-      withTiming(0, { duration: 600, easing: Easing.out(Easing.cubic) })
+      TEXT_DELAY_MS,
+      withTiming(0, { duration: Motion.duration.splash, easing: Motion.easing.enter }),
     );
 
+    // Handoff runs on the JS thread already, so it calls the callback directly.
+    // There is no worklet boundary to cross here.
     const timer = setTimeout(() => {
-      runOnJS(onFinish)();
-    }, 2400);
+      onFinish();
+    }, HANDOFF_MS);
 
     return () => clearTimeout(timer);
   }, [logoScale, logoTranslateY, circleScale, circleOpacity, textOpacity, textTranslateY, onFinish]);
@@ -164,11 +155,28 @@ export default function AnimatedSplashScreen({ onFinish }: AnimatedSplashScreenP
     <View style={styles.container}>
       <View style={styles.background} />
 
-      <Animated.View style={[styles.circle, circleAnimatedStyle]} />
+      <Animated.View
+        style={[
+          styles.circle,
+          {
+            left: windowWidth / 2 - CIRCLE_START_SIZE / 2,
+            top: windowHeight / 2 - CIRCLE_START_SIZE / 2,
+          },
+          circleAnimatedStyle,
+        ]}
+      />
 
       <Image
         source={require('../../assets/images/splash-logo-full.png')}
-        style={styles.ghostLogo}
+        style={[
+          styles.ghostLogo,
+          {
+            width: ghostLogoSize,
+            height: ghostLogoSize,
+            top: -ghostLogoSize * 0.15,
+            left: -ghostLogoSize * 0.15,
+          },
+        ]}
         tintColor={SPLASH_ON_BRAND}
         resizeMode="contain"
       />
@@ -184,7 +192,20 @@ export default function AnimatedSplashScreen({ onFinish }: AnimatedSplashScreenP
         style={[styles.textContainer, { width: textBlockWidth, top: textBlockTop }, textAnimatedStyle]}
         onLayout={handleBlockLayout}
       >
-        <Text style={styles.title} maxFontSizeMultiplier={TEXT_BLOCK_MAX_FONT_SCALE}>
+        {/*
+          Both lines are explicitly full width. Without that, Android measured the
+          lockup at a narrow intrinsic box and clipped it ("PeachSp", "PEACH OF MIND
+          FOR YOUR"). The title is one unbreakable word, so it also shrinks to fit
+          rather than ellipsizing; the tagline is allowed to wrap so the tracking is
+          never traded away.
+        */}
+        <Text
+          style={styles.title}
+          maxFontSizeMultiplier={TEXT_BLOCK_MAX_FONT_SCALE}
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.6}
+        >
           PeachSpend
         </Text>
         <Text
@@ -217,8 +238,6 @@ const styles = StyleSheet.create({
     height: CIRCLE_START_SIZE,
     borderRadius: CIRCLE_START_SIZE / 2,
     backgroundColor: SPLASH_ACCENT_CIRCLE,
-    left: SCREEN_WIDTH / 2 - CIRCLE_START_SIZE / 2,
-    top: SCREEN_HEIGHT / 2 - CIRCLE_START_SIZE / 2,
   },
   logo: {
     width: LOGO_SIZE,
@@ -227,40 +246,35 @@ const styles = StyleSheet.create({
   },
   ghostLogo: {
     position: 'absolute',
-    width: GHOST_LOGO_SIZE,
-    height: GHOST_LOGO_SIZE,
-    top: -GHOST_LOGO_SIZE * 0.15,
-    left: -GHOST_LOGO_SIZE * 0.15,
     opacity: 0.12,
   },
   textContainer: {
     position: 'absolute',
     // Explicit left edge plus the window derived width centres the block by
     // geometry rather than by the parent centring a shrink wrapped measurement.
-    // The vertical edge is the top, applied inline from the measured one line
-    // height, so the block stays put when the tagline is one line and grows
-    // downward into empty space when it is two.
     left: TEXT_BLOCK_GUTTER,
     alignItems: 'center',
   },
   title: {
+    width: '100%',
     fontFamily: 'NotoSerif_700Bold',
     fontSize: 32,
     color: SPLASH_ON_BRAND,
     letterSpacing: -0.5,
     textAlign: 'center',
+    includeFontPadding: false,
   },
   subtitle: {
+    width: '100%',
     fontFamily: 'Manrope_400Regular',
     fontSize: 13,
     color: SPLASH_ON_BRAND,
     marginTop: 4,
-    letterSpacing: 4,
+    // Balanced tracking: the full tagline fits one line at every supported width
+    // and still wraps cleanly instead of clipping if the OS text scale is raised.
+    letterSpacing: 2,
     textTransform: 'uppercase',
     textAlign: 'center',
-    // No numberOfLines and no shrink rule: when the width cannot hold the
-    // letter spaced line it wraps to a second centred line, which keeps the
-    // locked 13px size and 4px tracking. The longest single word is 120px at
-    // the cap, well inside the narrowest block of 272px.
+    includeFontPadding: false,
   },
 });

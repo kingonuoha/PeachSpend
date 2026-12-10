@@ -43,6 +43,12 @@ import { ScalePressable } from '../../components/ui/ScalePressable';
 import { PeachButton } from '../../components/ui/PeachButton';
 import { SearchFilterBar } from '../../components/ui/SearchFilterBar';
 import { DateRangePicker } from '../../components/ui/DateRangePicker';
+import {
+  DurationFilterSheet,
+  durationLabel,
+  formatPeriodRange,
+  insightDigestTitle,
+} from '../../components/ui/DurationFilterSheet';
 import { SpendingDonut } from '../../components/analytics/SpendingDonut';
 import { CategoryBreakdown } from '../../components/analytics/CategoryBreakdown';
 import { ExpenseCalendar } from '../../components/analytics/ExpenseCalendar';
@@ -69,39 +75,11 @@ const HEADER_CONTROL_SIZE = 44;
 
 export type InsightSectionTab = 'cashflow' | 'categories' | 'transactions';
 
-const TIMEFRAMES: { key: InsightTimeframe; label: string }[] = [
-  { key: 'week', label: 'This Week' },
-  { key: 'month', label: 'This Month' },
-  { key: 'all', label: 'All Time' },
-  { key: 'custom', label: 'Custom Range' },
-];
-
 const SECTION_TABS: { key: InsightSectionTab; label: string }[] = [
   { key: 'cashflow', label: 'Cashflow' },
   { key: 'categories', label: 'Categories' },
   { key: 'transactions', label: 'Transactions' },
 ];
-
-interface PeriodLike {
-  start: number;
-  end: number;
-}
-
-function formatPeriod(period: PeriodLike): string {
-  const start = new Date(period.start);
-  const end = new Date(period.end);
-  const startLabel = start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  const endLabel = end.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-  return `${startLabel} to ${endLabel}`;
-}
-
-function digestTitle(timeframe: InsightTimeframe, period: PeriodLike): string {
-  const month = new Date(period.start).toLocaleDateString(undefined, { month: 'long' });
-  if (timeframe === 'week') return `${month} Weekly Digest`;
-  if (timeframe === 'month') return `${month} Digest`;
-  if (timeframe === 'all') return 'All-time Digest';
-  return 'Custom Range Digest';
-}
 
 export default function AnalyticsScreen() {
   const router = useRouter();
@@ -299,7 +277,7 @@ export default function AnalyticsScreen() {
   const spentShare = snapshot && snapshot.totalIncome > 0
     ? Math.round((snapshot.totalSpent / snapshot.totalIncome) * 100)
     : null;
-  const currentTimeframeLabel = TIMEFRAMES.find(t => t.key === query.timeframe)?.label ?? 'Period';
+  const currentTimeframeLabel = durationLabel(query.timeframe);
 
   // Two distinct zero states. An empty period is an on-ramp, so it offers the two
   // real routes into the ledger. A filtered list with no match keeps the recovery
@@ -637,7 +615,7 @@ export default function AnalyticsScreen() {
                   ? `Total Spent: ${pricesVisible ? formatCurrency(snapshot.totalSpent, currency) : '••••'}`
                   : null}
               </Text>
-              <Text style={styles.narrativePeriod}>{snapshot ? formatPeriod(snapshot.period) : null}</Text>
+              <Text style={styles.narrativePeriod}>{snapshot ? formatPeriodRange(snapshot.period) : null}</Text>
             </View>
           </LinearGradient>
 
@@ -651,7 +629,7 @@ export default function AnalyticsScreen() {
                   </View>
                   <View style={{ flexShrink: 1, minWidth: 0 }}>
                     <Text style={[styles.digestTitle, { color: ts.raw.onSurface }]} numberOfLines={1}>
-                      {snapshot ? digestTitle(query.timeframe, snapshot.period) : 'Digest'}
+                      {snapshot ? insightDigestTitle(query.timeframe, snapshot.period) : 'Digest'}
                     </Text>
                     <Text style={[styles.digestMeta, { color: ts.raw.onSurfaceVariant }]}>
                       {digest.status === 'generating'
@@ -856,60 +834,15 @@ export default function AnalyticsScreen() {
         />
       )}
 
-      {/* Duration Selector Sheet Modal */}
-      <Modal visible={timeframeSheetVisible} transparent animationType="fade" onRequestClose={() => setTimeframeSheetVisible(false)}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Close duration selector"
-          style={styles.modalBackdrop}
-          onPress={() => setTimeframeSheetVisible(false)}
-        >
-          <Pressable style={[styles.sheet, { backgroundColor: ts.raw.surface, borderColor: ts.raw.outline }]} onPress={() => undefined}>
-            <View style={[styles.sheetHandle, { backgroundColor: ts.bg.elevated }]} />
-            <View style={styles.sheetHeaderRow}>
-              <View style={{ flexShrink: 1, minWidth: 0 }}>
-                <Text style={[styles.sheetTitle, { color: ts.raw.onSurface }]}>Select Timeframe</Text>
-                <Text style={[styles.sheetSub, { color: ts.raw.onSurfaceVariant }]}>Choose duration for Insights</Text>
-              </View>
-              <ScalePressable
-                accessibilityRole="button"
-                accessibilityLabel="Close timeframe sheet"
-                onPress={() => setTimeframeSheetVisible(false)}
-                hitSlop={10}
-                style={styles.sheetClose}
-              >
-                <X size={16} color={ts.raw.onSurfaceVariant} />
-              </ScalePressable>
-            </View>
-            <View style={{ gap: Spacing.s1 }}>
-              {TIMEFRAMES.map(option => {
-                const active = option.key === query.timeframe;
-                return (
-                  <ScalePressable
-                    key={option.key}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    accessibilityLabel={option.label}
-                    onPress={() => onSelectTimeframe(option.key)}
-                    style={[styles.sortRow, active ? { backgroundColor: ts.raw.purple100 } : null]}
-                  >
-                    <Text
-                      style={[
-                        styles.sortLabel,
-                        { color: active ? ts.raw.primary : ts.raw.onSurface },
-                        active ? styles.sortLabelActive : null,
-                      ]}
-                    >
-                      {option.label}
-                    </Text>
-                    {active ? <Check size={16} color={ts.raw.primary} /> : null}
-                  </ScalePressable>
-                );
-              })}
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* Duration Selector Sheet. One shared component, so the eight presets and the
+          scroll behaviour are the same here and on Spending Recap. */}
+      <DurationFilterSheet
+        visible={timeframeSheetVisible}
+        activeKey={query.timeframe}
+        onSelect={onSelectTimeframe}
+        onClose={() => setTimeframeSheetVisible(false)}
+        subtitle="Choose the duration for Insights"
+      />
 
       {/* Sort Sheet Modal */}
       <SortSheet
@@ -923,10 +856,12 @@ export default function AnalyticsScreen() {
       />
 
       {/* Date Range Picker */}
+      {/* Seeded from the active custom range, so reopening the picker shows the
+          window the screen is actually analysing instead of an empty calendar. */}
       <DateRangePicker
         visible={datePickerVisible}
-        startDate={null}
-        endDate={null}
+        startDate={typeof query.customStart === 'number' ? new Date(query.customStart) : null}
+        endDate={typeof query.customEnd === 'number' ? new Date(query.customEnd) : null}
         onApply={onApplyCustomRange}
         onClose={() => setDatePickerVisible(false)}
       />

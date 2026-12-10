@@ -1,8 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
-  AccessibilityInfo,
   Animated,
-  Easing,
   Pressable,
   Text,
   View,
@@ -15,6 +13,8 @@ import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Circle, Path } from 'react-native-svg';
 import { DarkTheme, Gradients, LightTheme, Radii, Spacing, Typography } from '../../constants/tokens';
+import { Motion } from '../../constants/motion';
+import { useReduceMotion } from '../../hooks/useReduceMotion';
 import { useThemeStyles } from '../../hooks/useThemeStyles';
 
 import { cssInterop } from 'react-native-css-interop';
@@ -58,8 +58,7 @@ interface PeachButtonProps {
   accessibilityLabel?: string;
 }
 
-const PRESS_SCALE = 0.97;
-const PRESS_DURATION = 150;
+const PRESS_SCALE = Motion.pressScale;
 const SPINNER_SIZE = 20;
 // Minimum touch target in points. Short buttons keep their visual height and
 // earn the remainder through hitSlop so the design intent survives.
@@ -87,25 +86,8 @@ const SIZES: Record<PeachButtonSize, SizePreset> = {
 };
 
 // Tracks the OS reduce-motion setting so press scale and spinner rotation can
-// be suppressed without adding a second motion implementation.
-function useReduceMotion() {
-  const [reduceMotion, setReduceMotion] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
-      if (active) setReduceMotion(value);
-    });
-    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
-    return () => {
-      active = false;
-      subscription.remove();
-    };
-  }, []);
-
-  return reduceMotion;
-}
-
+// be suppressed without adding a second motion implementation. Phase 21 M1 moved
+// this off a per-instance AccessibilityInfo listener and onto the shared store.
 function ButtonSpinner({ color, reduceMotion }: { color: string; reduceMotion: boolean }) {
   const spin = useState(() => new Animated.Value(0))[0];
 
@@ -117,9 +99,9 @@ function ButtonSpinner({ color, reduceMotion }: { color: string; reduceMotion: b
     const loop = Animated.loop(
       Animated.timing(spin, {
         toValue: 1,
-        // Tailwind animate-spin is 1s linear infinite.
+        // Tailwind animate-spin is a 1s linear infinite rotation.
         duration: 1000,
-        easing: Easing.linear,
+        easing: Motion.easing.linear,
         useNativeDriver: true,
       }),
     );
@@ -220,9 +202,8 @@ export const PeachButton: React.FC<PeachButtonProps> = ({
       return;
     }
     Animated.timing(scale, {
+      ...Motion.timing.press,
       toValue,
-      duration: PRESS_DURATION,
-      easing: Easing.inOut(Easing.ease),
       useNativeDriver: true,
     }).start();
   };

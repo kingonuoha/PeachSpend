@@ -20,6 +20,7 @@ import {
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { format } from 'date-fns';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Haptics from 'expo-haptics';
 import {
   AlertTriangle,
@@ -51,11 +52,15 @@ import { PeachButton } from '../../components/ui/PeachButton';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { CategoryGlyph } from '../../components/capture/CategoryGlyph';
 import { CategoryPickerSheet, type CaptureCategory } from '../../components/capture/CategoryPickerSheet';
+import { DateTimeFieldSheet } from '../../components/capture/DateTimeFieldSheet';
 import { useExpenseDetail, type ExpenseCategoryMeta } from '../../hooks/useExpenseDetail';
 import { databaseService } from '../../services/DatabaseService';
 import type { ExpenseRecordOrigin } from '../../data/ExpenseDetail';
+import { TransactionDateError } from '../../data/contracts';
 import type { Expense } from '../../types/database';
 import { formatCurrency, getCurrencyPrefix } from '../../utils/currency';
+import { clampTransactionDate } from '../../utils/transactionDate';
+import { merchantDisplayName } from '../../utils/displayName';
 
 const MASK = '••••';
 const NOTE_MAX = 140;
@@ -226,6 +231,15 @@ export default function ExpenseDetailScreen() {
     if (!stored) throw new Error('amount_read_back_failed');
   }, [currency, readBack]);
 
+  // Phase 21 M5 (Issue 7). The transaction date is editable from the detail view. The
+  // write goes through the data layer's own guard and the row is read back, so the
+  // value on screen is always the stored one and never an optimistic guess.
+  const saveTransactionDate = useCallback(async (id: string, timestamp: number) => {
+    await databaseService.updateExpenseDate(id, timestamp);
+    const stored = await readBack(id);
+    if (!stored) throw new Error('date_read_back_failed');
+  }, [readBack]);
+
   const pricesVisible = settings.prices_visible !== 'false';
   const active = records[currentIndex];
   const activeOrigin = active ? originOf(active) : initialOrigin;
@@ -266,7 +280,7 @@ export default function ExpenseDetailScreen() {
     const expense = records[currentIndex];
     if (!expense) return;
     const lines = [
-      `Merchant: ${expense.merchant}`,
+      `Merchant: ${merchantDisplayName(expense.merchant, categoryMeta[expense.category]?.title ?? expense.category)}`,
       `Amount: ${formatCurrency(expense.amount, expense.currency || currency)}`,
       `Category: ${categoryMeta[expense.category]?.title ?? expense.category}`,
       `Date: ${format(new Date(expense.date), 'MMMM dd, yyyy HH:mm')}`,
@@ -575,6 +589,7 @@ export default function ExpenseDetailScreen() {
               onToggleReimbursable={setReimbursable}
               onSaveMerchant={saveMerchant}
               onSaveAmount={saveAmount}
+              onSaveDate={saveTransactionDate}
             />
           )}
         />
@@ -687,6 +702,7 @@ interface DetailPageProps {
   onToggleReimbursable: (id: string, value: boolean) => Promise<void>;
   onSaveMerchant: (id: string, merchant: string) => Promise<void>;
   onSaveAmount: (id: string, expense: Expense, amount: number) => Promise<void>;
+  onSaveDate: (id: string, timestamp: number) => Promise<void>;
 }
 
 function DetailPage({
@@ -712,6 +728,7 @@ function DetailPage({
   onToggleReimbursable,
   onSaveMerchant,
   onSaveAmount,
+  onSaveDate,
 }: DetailPageProps) {
   const ts = useThemeStyles();
   const insets = useSafeAreaInsets();
@@ -727,6 +744,13 @@ function DetailPage({
   const [amountEditing, setAmountEditing] = useState(false);
   const [amountError, setAmountError] = useState<string | null>(null);
   const [amountSaving, setAmountSaving] = useState(false);
+  // Phase 21 M5 transaction date editor.
+  const [dateEditing, setDateEditing] = useState(false);
+  const [dateDraft, setDateDraft] = useState<Date>(() => new Date(expense.date));
+  const [dateError, setDateError] = useState<string | null>(null);
+  const [dateSaving, setDateSaving] = useState(false);
+  const [dateMode, setDateMode] = useState<'date' | 'time'>('date');
+  const [androidPickerMode, setAndroidPickerMode] = useState<'date' | 'time' | null>(null);
 
   const meta = categoryMeta[expense.category];
   const categoryTitle = meta?.title ?? expense.category;
@@ -744,10 +768,15 @@ function DetailPage({
   const originalText = formatCurrency(expense.amount, expense.currency || currency);
   const storedCurrency = expense.currency || currency;
   const dateLabel = format(new Date(expense.date), 'EEEE, MMMM d, yyyy');
-  const timeLabel = format(new Date(expense.date), 'HH:mm');
-  // Hero badge is the canonical 12-hour clock (HTML 230, PNG "2:14 PM"); the
-  // metadata Recorded Time row keeps the canonical 24-hour clock (HTML 327).
+  // Phase 21 M5. `expense.date` is when the transaction happened;
+  // `expense.created_at` is when the row was written. They are separate facts and are
+  // labelled as such, so a corrected date never rewrites the record's own history.
+  const transactionTimeLabel = format(new Date(expense.date), 'HH:mm');
+  const createdAt = Number.isFinite(expense.created_at) && expense.created_at > 0 ? expense.created_at : null;
+  const recordedLabel = createdAt ? format(new Date(createdAt), 'MMM d, yyyy · HH:mm') : 'Not recorded';
   const timeBadgeLabel = format(new Date(expense.date), 'h:mm a');
+  const dateDraftLabel = format(dateDraft, 'EEE, MMM d · h:mm a');
+
 
   // The one real anchor that exists for this record: the share of the category limit
   // the user set for this category. Both numbers are already in the app currency, so
@@ -767,11 +796,9 @@ function DetailPage({
   }, [expense.merchant]);
 
   const commitMerchant = useCallback(async () => {
+    // Phase 21 M4: the merchant is optional, so clearing it is a real edit rather
+    // than an error. The row then shows the category or the unnamed fallback.
     const trimmed = merchantDraft.trim();
-    if (!trimmed) {
-      setMerchantError('Merchant name cannot be empty');
-      return;
-    }
     if (trimmed === expense.merchant) {
       setMerchantEditing(false);
       return;
@@ -789,6 +816,54 @@ function DetailPage({
       setMerchantSaving(false);
     }
   }, [expense.id, expense.merchant, merchantDraft, onSaveMerchant]);
+
+  // Phase 21 M5. Opening the editor seeds the draft from the stored date, so a
+  // cancelled edit can never leak a half-picked value into a later save.
+  const startDateEdit = useCallback(() => {
+    setDateDraft(new Date(expense.date));
+    setDateError(null);
+    setDateMode('date');
+    setDateEditing(true);
+    if (Platform.OS === 'android') setAndroidPickerMode('date');
+  }, [expense.date]);
+
+  const applyDateDraft = useCallback((_event: unknown, next: Date) => {
+    // The same guard the entry forms use: a future instant is clamped to now before
+    // it can reach the draft, and a non-finite value is refused.
+    const clamped = clampTransactionDate(next.getTime());
+    if (clamped === null) {
+      setDateError('That date cannot be saved. Pick a date up to now.');
+      return;
+    }
+    setDateDraft(new Date(clamped));
+    setDateError(null);
+  }, []);
+
+  const commitDate = useCallback(async () => {
+    setDateSaving(true);
+    setDateError(null);
+    try {
+      await onSaveDate(expense.id, dateDraft.getTime());
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setDateEditing(false);
+      setAndroidPickerMode(null);
+    } catch (error) {
+      if (error instanceof TransactionDateError) {
+        setDateError('That date cannot be saved. Pick a date up to now.');
+      } else {
+        setDateError('Could not save the new date. Try again.');
+      }
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    } finally {
+      setDateSaving(false);
+    }
+  }, [dateDraft, expense.id, onSaveDate]);
+
+  const openAndroidPicker = useCallback((mode: 'date' | 'time') => {
+    void Haptics.selectionAsync();
+    setDateMode(mode);
+    setAndroidPickerMode(mode);
+  }, []);
 
   const startAmountEdit = useCallback(() => {
     // The privacy eye exists to hide amounts, so it also hides the editor rather than
@@ -974,7 +1049,7 @@ function DetailPage({
                 <Pressable
                   onPress={startMerchantEdit}
                   accessibilityRole="button"
-                  accessibilityLabel={`Merchant ${expense.merchant}. Edit merchant`}
+                  accessibilityLabel={`Merchant ${merchantDisplayName(expense.merchant, categoryTitle)}. Edit merchant`}
                   style={styles.merchantTitleRow}
                 >
                   <Text
@@ -982,7 +1057,7 @@ function DetailPage({
                     style={[Typography.headlineMd, styles.merchantTitle, { color: ts.raw.onSurface }]}
                     numberOfLines={1}
                   >
-                    {expense.merchant}
+                    {merchantDisplayName(expense.merchant, categoryTitle)}
                   </Text>
                   <Pencil size={13} color={ts.raw.onSurfaceVariant} />
                 </Pressable>
@@ -1123,7 +1198,7 @@ function DetailPage({
                   Auto-Capture Memory Updated
                 </Text>
                 <Text style={[Typography.micro, styles.learnedAlertText, { color: ts.raw.onSurfaceVariant }]}>
-                  Future auto-captures from {expense.merchant} will categorize under {learnedCategory}.
+                  Future auto-captures from {merchantDisplayName(expense.merchant, categoryTitle)} will categorize under {learnedCategory}.
                 </Text>
               </View>
             </View>
@@ -1227,10 +1302,84 @@ function DetailPage({
           </View>
         </LuminousCard>
 
-        {/* Metadata card (HTML 320-341) */}
+        {/* Metadata card (HTML 320-341). Phase 21 M5 separates the transaction clock
+            from the record's own timestamp and makes the transaction date editable. */}
         <LuminousCard variant="high" style={styles.metaCard}>
-          <MetaRow label="Transaction Date" value={dateLabel} />
-          <MetaRow label="Recorded Time" value={timeLabel} />
+          {dateEditing ? (
+            <View style={styles.dateEditor}>
+              <View style={styles.dateEditorHeader}>
+                <Text style={[Typography.micro, styles.uppercase, { color: ts.raw.onSurfaceVariant }]}>Transaction Date &amp; Time</Text>
+                <Text style={[Typography.labelMd, { color: ts.raw.onSurface }]} numberOfLines={1}>{dateDraftLabel}</Text>
+              </View>
+
+              {Platform.OS === 'android' ? (
+                <View style={styles.dateModeRow}>
+                  <Pressable
+                    onPress={() => openAndroidPicker('date')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Pick the transaction date"
+                    style={[styles.dateModeButton, { borderColor: ts.raw.outline, backgroundColor: ts.bg.low }]}
+                  >
+                    <Text style={[Typography.labelMd, { color: ts.raw.primary }]}>Pick date</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => openAndroidPicker('time')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Pick the transaction time"
+                    style={[styles.dateModeButton, { borderColor: ts.raw.outline, backgroundColor: ts.bg.low }]}
+                  >
+                    <Text style={[Typography.labelMd, { color: ts.raw.primary }]}>Pick time</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {dateError ? (
+                <Text style={[Typography.micro, { color: ts.raw.danger }]}>{dateError}</Text>
+              ) : (
+                <Text style={[Typography.micro, { color: ts.raw.onSurfaceVariant }]}>
+                  A transaction cannot be dated in the future.
+                </Text>
+              )}
+
+              <View style={styles.dateEditorActions}>
+                <PeachButton
+                  title="Cancel"
+                  variant="quiet"
+                  size="sm"
+                  onPress={() => { setDateEditing(false); setDateError(null); setAndroidPickerMode(null); }}
+                  disabled={dateSaving}
+                />
+                <PeachButton
+                  title="Save date"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => { void commitDate(); }}
+                  isLoading={dateSaving}
+                  disabled={dateSaving}
+                />
+              </View>
+            </View>
+          ) : (
+            <Pressable
+              onPress={startDateEdit}
+              accessibilityRole="button"
+              accessibilityLabel={`Transaction date ${dateLabel}. Tap to change`}
+              style={styles.metaActionRow}
+            >
+              <View style={styles.metaActionText}>
+                <Text style={[Typography.labelMd, { color: ts.raw.onSurfaceVariant }]}>Transaction Date</Text>
+                <Text style={[Typography.labelBold, styles.metaValue, { color: ts.raw.onSurface }]} numberOfLines={1}>
+                  {dateLabel}
+                </Text>
+              </View>
+              <View style={styles.metaEdit}>
+                <Text style={[Typography.micro, { color: ts.raw.primary }]}>Change</Text>
+                <Pencil size={12} color={ts.raw.primary} />
+              </View>
+            </Pressable>
+          )}
+          <MetaRow label="Transaction Time" value={transactionTimeLabel} />
+          <MetaRow label="Logged At" value={recordedLabel} />
           <MetaRow label="Capture Source" value={originLabel} last />
         </LuminousCard>
 
@@ -1289,6 +1438,31 @@ function DetailPage({
           </Text>
         </View>
       </ScrollView>
+
+      {/* The date editor's platform surfaces. Android keeps its own system dialogs;
+          iOS uses the shared bottom sheet both entry forms mount. */}
+      {Platform.OS === 'android' && androidPickerMode !== null ? (
+        <DateTimePicker
+          value={dateDraft}
+          mode={androidPickerMode}
+          is24Hour={false}
+          display="default"
+          maximumDate={new Date()}
+          onValueChange={(_event, next) => { applyDateDraft(_event, next); setAndroidPickerMode(null); }}
+          onDismiss={() => setAndroidPickerMode(null)}
+        />
+      ) : null}
+
+      <DateTimeFieldSheet
+        visible={Platform.OS === 'ios' && dateEditing}
+        value={dateDraft}
+        mode={dateMode}
+        maximumDate={new Date()}
+        onValueChange={applyDateDraft}
+        onDismiss={() => { setDateEditing(false); setDateError(null); }}
+        onSwitchMode={mode => { setDateMode(mode); }}
+        onDone={() => { void commitDate(); }}
+      />
     </View>
   );
 }
@@ -1585,6 +1759,31 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.s2,
   },
   metaValue: { flexShrink: 1, minWidth: 0, textAlign: 'right' },
+  // Pressable transaction date row. Keeps the MetaRow rhythm while adding the edit
+  // affordance, so the card does not change shape when the editor closes.
+  metaActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.s3,
+    paddingVertical: Spacing.s2,
+    minHeight: 44,
+    borderBottomWidth: 1,
+  },
+  metaActionText: { flex: 1, minWidth: 0 },
+  metaEdit: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s1, flexShrink: 0 },
+  dateEditor: { gap: Spacing.s2, paddingVertical: Spacing.s2, borderBottomWidth: 1 },
+  dateEditorHeader: { gap: 2 },
+  dateModeRow: { flexDirection: 'row', gap: Spacing.s2 },
+  dateModeButton: {
+    flex: 1,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: Radii.sm,
+    borderWidth: 1,
+  },
+  dateEditorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: Spacing.s2 },
 
   receiptHeader: {
     flexDirection: 'row',

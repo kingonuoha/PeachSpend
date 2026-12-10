@@ -9,7 +9,7 @@ describe('bottom clearance for the floating tab bar', () => {
       expect(resolveBottomClearance(true, inset)).toBe(tabBarOccupiedHeight(inset));
     }
     // A device reporting no inset still clears the bar's own height.
-    expect(resolveBottomClearance(true, 0)).toBe(90);
+    expect(resolveBottomClearance(true, 0)).toBe(96);
   });
 
   it('gives the safe area only outside the tabs group, so no dead space is added', () => {
@@ -41,7 +41,7 @@ describe('bottom clearance for the floating tab bar', () => {
       // the one the composer's reported defect needed.
       expect(resolveBottomClearance(true, inset)).toBe(TAB_BAR_HEIGHT + inset);
     }
-    expect(resolveBottomClearance(true, 34, false)).toBe(124);
+    expect(resolveBottomClearance(true, 34, false)).toBe(130);
   });
 
   it('leaves a screen outside the tabs group on the safe area with the keyboard open or closed', () => {

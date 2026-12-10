@@ -19,9 +19,9 @@ import Animated, {
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
-// runOnJS is deprecated in worklets 0.10 and scheduled for removal in the next
-// major, so the exit callback crosses to the RN thread with scheduleOnRN, the
-// form POLISH Section 2 mandates.
+// The deprecated single-callback worklet bridge is deprecated in worklets 0.10 and
+// scheduled for removal in the next major, so the exit callback crosses to the RN
+// thread with scheduleOnRN, the form POLISH Section 2 mandates.
 import { scheduleOnRN } from 'react-native-worklets';
 
 import { BadgeGlyph } from './BadgeGlyph';

@@ -57,7 +57,7 @@ const baseGate: VerificationGateInput = {
   saving: false,
 };
 
-describe('verification confirm gate (BUG-09-14)', () => {
+describe('verification confirm gate', () => {
   it('confirms a scanned product that has no merchant', () => {
     // Scan and share callers pass no source, which is the scanned behaviour.
     const unset = resolveVerificationGate({ ...baseGate, merchant: '' });
@@ -71,11 +71,23 @@ describe('verification confirm gate (BUG-09-14)', () => {
     expect(product.canConfirm).toBe(true);
   });
 
-  it('still blocks a manual entry that has not been filled in yet', () => {
+  it('confirms a manual entry whose merchant is blank, because Merchant is optional', () => {
+    // Phase 21 M4 (Issue 6, D2). The manual form no longer requires a merchant, so
+    // a manual batch confirm must not be blocked on one either.
     const gate = resolveVerificationGate({ ...baseGate, merchant: '', source: 'manual' });
-    expect(gate.merchantRequired).toBe(true);
-    expect(gate.merchantError).toBe(true);
-    expect(gate.canConfirm).toBe(false);
+    expect(gate.merchantRequired).toBe(false);
+    expect(gate.merchantError).toBe(false);
+    expect(gate.canConfirm).toBe(true);
+  });
+
+  it('does not treat a blank merchant as a required field on any capture source', () => {
+    const sources = [undefined, 'ocr', 'share', 'manual', 'auto_capture', 'chat', 'import'] as const;
+    for (const source of sources) {
+      const gate = resolveVerificationGate({ ...baseGate, merchant: '   ', source });
+      expect(gate.merchantRequired).toBe(false);
+      expect(gate.merchantError).toBe(false);
+      expect(gate.canConfirm).toBe(true);
+    }
   });
 
   it('leaves a receipt with a merchant unaffected', () => {
@@ -89,9 +101,12 @@ describe('verification confirm gate (BUG-09-14)', () => {
   });
 
   it('keeps every non-merchant gate exactly as it was', () => {
+    // Making the merchant optional must not weaken amount or category validation.
     expect(resolveVerificationGate({ ...baseGate, total: 0 }).canConfirm).toBe(false);
     expect(resolveVerificationGate({ ...baseGate, total: -5 }).canConfirm).toBe(false);
+    expect(resolveVerificationGate({ ...baseGate, merchant: '', total: 0 }).canConfirm).toBe(false);
     expect(resolveVerificationGate({ ...baseGate, categoryId: '  ' }).canConfirm).toBe(false);
+    expect(resolveVerificationGate({ ...baseGate, merchant: '', categoryId: '' }).canConfirm).toBe(false);
     expect(resolveVerificationGate({ ...baseGate, itemCount: 0 }).canConfirm).toBe(false);
     expect(resolveVerificationGate({ ...baseGate, saving: true }).canConfirm).toBe(false);
   });

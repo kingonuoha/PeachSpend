@@ -31,6 +31,13 @@ export interface DateTimeFieldSheetProps {
   onDismiss: () => void;
   onSwitchMode: (mode: DateTimeFieldMode) => void;
   onDone: () => void;
+  /**
+   * Upper bound for a date selection. Phase 21 M5 passes the current time so an
+   * accidental future transaction date cannot be picked. The time wheels ignore it
+   * because a time on today's date is still today; the screen clamps the composed
+   * timestamp again before it is saved.
+   */
+  maximumDate?: Date;
 }
 
 export function DateTimeFieldSheet({
@@ -41,6 +48,7 @@ export function DateTimeFieldSheet({
   onDismiss,
   onSwitchMode,
   onDone,
+  maximumDate,
 }: DateTimeFieldSheetProps) {
   const ts = useThemeStyles();
   const insets = useSafeAreaInsets();
@@ -89,6 +97,7 @@ export function DateTimeFieldSheet({
             display="spinner"
             is24Hour={false}
             themeVariant={ts.isDark ? 'dark' : 'light'}
+            maximumDate={maximumDate}
             onValueChange={onValueChange}
             onDismiss={onDismiss}
           />

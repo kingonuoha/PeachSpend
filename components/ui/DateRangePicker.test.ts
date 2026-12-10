@@ -32,7 +32,7 @@ vi.mock('../../hooks/useReduceMotion', () => ({ useReduceMotion: () => false }))
 // eslint-disable-next-line import/first
 import { eachDayOfInterval } from 'date-fns';
 // eslint-disable-next-line import/first
-import { customRangeBounds } from './DateRangePicker';
+import { customRangeBounds, rangeSeedKey, resolveRangeSeed } from './DateRangePicker';
 
 interface Period { start: number; end: number }
 
@@ -100,5 +100,67 @@ describe('DateRangePicker custom range bounds (DEC-B110)', () => {
     const raw: Period = { start: cells[0].getTime(), end: cells[cells.length - 1].getTime() };
     expect(isInsidePeriod(lastDayRecord, raw)).toBe(false);
     expect(isInsidePeriod(lastDayRecord, asPeriod(customRangeBounds(cells[0], cells[cells.length - 1])))).toBe(true);
+  });
+});
+
+// Phase 21 M2 (Issue 1). The picker used to read its seed once on mount, so reopening
+// it kept the previous session's range and the active custom window never reached the
+// calendar. `resolveRangeSeed` is the decision the component applies during render.
+describe('DateRangePicker re-seed on open (Phase 21 M2)', () => {
+  const seedStart = at(2026, 10, 1).getTime();
+  const seedEnd = at(2026, 10, 30, 23, 59, 59, 999).getTime();
+  const now = at(2026, 11, 10, 9).getTime();
+
+  it('applies the active custom range when the sheet opens', () => {
+    const decision = resolveRangeSeed(true, null, new Date(seedStart), new Date(seedEnd), new Date(now));
+    expect(decision.apply).toBe(true);
+    expect(decision.start?.getTime()).toBe(seedStart);
+    expect(decision.end?.getTime()).toBe(seedEnd);
+    // The calendar opens on the month of the range, not on today.
+    expect(decision.month.getTime()).toBe(seedStart);
+    expect(decision.nextSeedKey).toBe(rangeSeedKey(new Date(seedStart), new Date(seedEnd)));
+  });
+
+  it('re-seeds when a second open carries a different range', () => {
+    const first = resolveRangeSeed(true, null, new Date(seedStart), new Date(seedEnd), new Date(now));
+    // While open with the same props nothing is rebuilt, so a user's in-progress picks
+    // are not thrown away mid-edit.
+    const sameProps = resolveRangeSeed(true, first.nextSeedKey, new Date(seedStart), new Date(seedEnd), new Date(now));
+    expect(sameProps.apply).toBe(false);
+
+    const otherStart = at(2026, 9, 5).getTime();
+    const otherEnd = at(2026, 9, 9, 23, 59).getTime();
+    const changed = resolveRangeSeed(true, first.nextSeedKey, new Date(otherStart), new Date(otherEnd), new Date(now));
+    expect(changed.apply).toBe(true);
+    expect(changed.start?.getTime()).toBe(otherStart);
+    expect(changed.end?.getTime()).toBe(otherEnd);
+    expect(changed.month.getTime()).toBe(otherStart);
+  });
+
+  it('arms the seed again on close, so reopening with identical props re-seeds', () => {
+    const first = resolveRangeSeed(true, null, new Date(seedStart), new Date(seedEnd), new Date(now));
+    const closed = resolveRangeSeed(false, first.nextSeedKey, new Date(seedStart), new Date(seedEnd), new Date(now));
+    expect(closed.nextSeedKey).toBeNull();
+    expect(closed.apply).toBe(false);
+
+    const reopened = resolveRangeSeed(true, closed.nextSeedKey, new Date(seedStart), new Date(seedEnd), new Date(now));
+    expect(reopened.apply).toBe(true);
+    expect(reopened.start?.getTime()).toBe(seedStart);
+  });
+
+  it('falls back to now when the screen has no custom range yet', () => {
+    const decision = resolveRangeSeed(true, null, null, null, new Date(now));
+    expect(decision.apply).toBe(true);
+    expect(decision.start?.getTime()).toBe(now);
+    expect(decision.end?.getTime()).toBe(now);
+    expect(decision.month.getTime()).toBe(now);
+    expect(decision.nextSeedKey).toBe('none|none');
+  });
+
+  it('reports a stable key for the same instants', () => {
+    expect(rangeSeedKey(new Date(seedStart), new Date(seedEnd)))
+      .toBe(rangeSeedKey(new Date(seedStart), new Date(seedEnd)));
+    expect(rangeSeedKey(null, null)).toBe('none|none');
+    expect(rangeSeedKey(new Date(seedStart), null)).not.toBe(rangeSeedKey(null, null));
   });
 });

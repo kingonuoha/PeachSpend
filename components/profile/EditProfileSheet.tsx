@@ -2,7 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   Image,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -12,7 +14,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import { GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
-import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
+import Animated from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
@@ -92,17 +94,9 @@ export function EditProfileSheet({
   const { height } = useWindowDimensions();
   const reduceMotion = useReduceMotion();
 
-  // Surface 10 keyboard avoidance. Replaces KeyboardAvoidingView with the same
-  // padding math, but measured and applied on the UI thread so the name input
-  // tracks the keyboard without waiting on a JS bridge frame. Applies on both
-  // platforms: per the Reanimated docs, while useAnimatedKeyboard is mounted it
-  // disables Android's default window resize for the whole app, so Android gets no
-  // system resize and this padding is the only keyboard handling. With the keyboard
-  // closed the height is 0, so the resting layout is unchanged.
-  const keyboard = useAnimatedKeyboard();
-  const keyboardPaddingStyle = useAnimatedStyle(() => ({
-    paddingBottom: keyboard.height.get(),
-  }));
+  // Surface 10 keyboard avoidance. A plain KeyboardAvoidingView on iOS padding,
+  // with Android left to its own window resize. The Reanimated keyboard hook this
+  // replaces disabled Android's native resize for the whole app while mounted.
 
   // POLISH Section 7: moving focus INTO the sheet when it opens. Best effort,
   // same AccessibilityInfo approach as the import drawer (surface 9); returning
@@ -266,8 +260,9 @@ export function EditProfileSheet({
       }}
     >
       <GestureHandlerRootView style={{ flex: 1 }}>
-        <Animated.View
-          style={[{ flex: 1, justifyContent: 'flex-end' }, keyboardPaddingStyle]}
+        <KeyboardAvoidingView
+          style={{ flex: 1, justifyContent: 'flex-end' }}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         >
           <Animated.View
             pointerEvents="none"
@@ -630,7 +625,7 @@ export function EditProfileSheet({
               </View>
             </ScrollView>
           </Animated.View>
-        </Animated.View>
+        </KeyboardAvoidingView>
       </GestureHandlerRootView>
     </Modal>
   );

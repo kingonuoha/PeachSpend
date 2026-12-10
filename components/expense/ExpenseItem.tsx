@@ -1,9 +1,10 @@
 import React from 'react';
-import { View, Text, TouchableOpacity } from 'react-native';
+import { View, Text, TouchableOpacity, type StyleProp, type TextStyle } from 'react-native';
 import { Expense } from '../../types/database';
 import { LuminousCard } from '../ui/LuminousCard';
 import { formatRelativeDate } from '../../utils/dateFormat';
 import { formatMoneyNumber } from '../../utils/currency';
+import { merchantDisplayName } from '../../utils/displayName';
 import { useSettings } from '../ui/SettingsProvider';
 import { useThemeStyles } from '../../hooks/useThemeStyles';
 import { useRouter } from 'expo-router';
@@ -19,7 +20,7 @@ interface ExpenseItemProps {
   detailOrderIds?: string[];
 }
 
-function HighlightedText({ text, query, style, numberOfLines }: { text: string; query?: string; style?: any; numberOfLines?: number }) {
+function HighlightedText({ text, query, style, numberOfLines }: { text: string; query?: string; style?: StyleProp<TextStyle>; numberOfLines?: number }) {
   const content = (() => {
     if (!query || !text.toLowerCase().includes(query.toLowerCase())) {
       return null;
@@ -68,7 +69,7 @@ const ExpenseItemComponent = ({ expense, searchQuery, detailOrigin, detailOrderI
       } as never);
       return;
     }
-    router.push(`/expense/${expense.id}` as any);
+    router.push(`/expense/${expense.id}` as never);
   };
 
   return (
@@ -80,7 +81,7 @@ const ExpenseItemComponent = ({ expense, searchQuery, detailOrigin, detailOrderI
         <View className="flex-1 mr-4">
           <View className="flex-row items-center gap-2">
             <HighlightedText 
-              text={expense.note || expense.merchant} 
+              text={expense.note || merchantDisplayName(expense.merchant)} 
               query={searchQuery}
               style={{ color: styles.text.onSurface, fontFamily: 'Manrope_700Bold', fontSize: 16, letterSpacing: -0.3, flexShrink: 1 }}
               numberOfLines={1}
@@ -92,7 +93,7 @@ const ExpenseItemComponent = ({ expense, searchQuery, detailOrigin, detailOrderI
             )}
           </View>
           <HighlightedText 
-            text={expense.note ? expense.merchant : expense.category} 
+            text={expense.note ? merchantDisplayName(expense.merchant) : expense.category} 
             query={searchQuery}
             style={{ color: styles.text.onSurfaceVariant60, fontFamily: 'Manrope_500Medium', fontSize: 12, letterSpacing: 0.5, textTransform: 'uppercase', marginTop: 2 }}
           />

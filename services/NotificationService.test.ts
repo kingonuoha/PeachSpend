@@ -157,7 +157,10 @@ describe('scheduleIncomeNotification and batching (Phase 20 M3)', () => {
 
     expect(detectionSheet).toContain('notificationService.scheduleIncomeNotification(saved.sourceName');
     expect(confirmHost).toContain('notificationService.scheduleIncomeNotification(saved.sourceName');
-    expect(manualIncome).toContain('notificationService.scheduleIncomeNotification(savedCandidate.sourceName');
+    // Phase 21 M4 made the income source optional, so the name is resolved through
+    // the shared display-name helper before it reaches the notification. The call
+    // still goes to the income path, never the expense one.
+    expect(manualIncome).toContain('notificationService.scheduleIncomeNotification(incomeDisplayName(savedCandidate.sourceName)');
     expect(manualIncome).not.toContain('scheduleExpenseNotification');
     expect(recurringService).toContain('if (isIncome)');
     expect(recurringService).toContain('notificationService.scheduleIncomeNotification(t.merchant');

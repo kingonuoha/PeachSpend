@@ -42,6 +42,7 @@ import { databaseService } from '../../services/DatabaseService';
 import { profileDataService } from '../../services/DataServices';
 import { formatCurrency } from '../../utils/currency';
 import { formatRelativeDateWithTime } from '../../utils/dateFormat';
+import { merchantDisplayName } from '../../utils/displayName';
 import type { Expense } from '../../types/database';
 import type { HomeSnapshot } from '../../data/HomeContracts';
 import type { AchievementState } from '../../data/ProfileContracts';
@@ -168,6 +169,7 @@ export default function HomeScreen() {
   const currencyCode = snapshot?.hero.currency ?? currency;
   const spend = snapshot?.hero.totalSpent ?? 0;
   const incomeTotal = snapshot?.hero.incomeTotal ?? 0;
+  const netBalance = incomeTotal - spend;
 
   const budget = useMemo(() => {
     const limit = parseStoredBudget(settings.monthly_budget);
@@ -382,26 +384,40 @@ export default function HomeScreen() {
             </View>
           </View>
 
-          {/* Tier 2, core outflow: the label and the single headline figure, with
-              the pacing pill moved down into its own tier. Chunking authority:
-              audit Screen 2 line 131 to 136. */}
-          <Text style={styles.outflowLabel}>TOTAL OUTFLOW ({month.toUpperCase()})</Text>
-
-          <View style={styles.amountRow}>
-            <Text style={styles.amount} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>
-              {visible ? money(spend) : MASK}
-            </Text>
-            <Text style={styles.currencyCode}>{currencyCode}</Text>
-          </View>
-
-          <View style={styles.summaryRow}>
-            <View style={styles.summaryItem}>
-              <View style={styles.incomeIcon}>
-                <ArrowDown size={12} color={Colors.success} />
+          {/* Tier 2, core outflow. Phase 21 M6 (Issue 9): the month is already stated
+              by the cycle row above, so the eyebrow no longer repeats it, and the
+              formatted amount already carries its currency symbol, so the trailing
+              currency code is gone. The right half now carries the real inflow and
+              the real net, so the card is balanced instead of left-heavy. */}
+          <View style={styles.balanceRow}>
+            <View style={styles.balancePrimary}>
+              <Text style={styles.outflowLabel}>TOTAL OUTFLOW</Text>
+              <Text style={styles.amount} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.55}>
+                {visible ? money(spend) : MASK}
+              </Text>
+            </View>
+            <View style={styles.balanceSecondary}>
+              <View style={styles.summaryItem}>
+                <View style={styles.incomeIcon}>
+                  <ArrowDown size={12} color={Colors.success} />
+                </View>
+                <Text style={styles.summaryLabel}>Income Inflow</Text>
               </View>
-              <Text style={styles.summaryLabel}>Income Inflow:</Text>
-              <Text style={styles.summaryValue} numberOfLines={1}>
+              <Text style={styles.summaryValue} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
                 {visible ? money(incomeTotal) : MASK}
+              </Text>
+              <Text style={[styles.summaryLabel, styles.balanceNetLabel]}>Net</Text>
+              <Text
+                style={[
+                  styles.summaryValue,
+                  styles.balanceNetValue,
+                  { color: netBalance >= 0 ? Colors.success : ts.raw.warning },
+                ]}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.7}
+              >
+                {visible ? `${netBalance >= 0 ? '+' : '-'}${money(Math.abs(netBalance))}` : MASK}
               </Text>
             </View>
           </View>
@@ -483,16 +499,21 @@ export default function HomeScreen() {
           <View style={styles.section}>
             <View style={styles.sectionHeader}>
               <View style={styles.sectionTitleRow}>
-                <Text style={[styles.sectionTitle, { color: ts.raw.onSurface }]}>Top Categories</Text>
-                <Text style={[styles.sectionMeta, { color: ts.raw.onSurfaceVariant }]}>{month}</Text>
+                <Text style={[styles.sectionTitle, { color: ts.raw.onSurface }]} numberOfLines={1}>Top Categories</Text>
+                <Text style={[styles.sectionMeta, { color: ts.raw.onSurfaceVariant }]} numberOfLines={1}>{month}</Text>
               </View>
-              <PeachButton
-                title="Recap"
-                variant="secondary"
-                size="xs"
-                icon={<Zap size={14} color={ts.raw.primary} />}
-                onPress={() => router.push({ pathname: '/spending-recap', params: { origin: 'home' } } as never)}
-              />
+              {/* Compact by construction: the header row gives the title the flexible
+                  space and this control only what its label needs, so the month and the
+                  section name keep their breathing room. */}
+              <View style={styles.recapAction}>
+                <PeachButton
+                  title="Recap"
+                  variant="secondary"
+                  size="xs"
+                  icon={<Zap size={13} color={ts.raw.primary} />}
+                  onPress={() => router.push({ pathname: '/spending-recap', params: { origin: 'home' } } as never)}
+                />
+              </View>
             </View>
 
             <ScrollView
@@ -809,7 +830,7 @@ function TransactionRow({
   return (
     <ScalePressable
       accessibilityRole="button"
-      accessibilityLabel={`${expense.merchant}, ${info?.title ?? expense.category}`}
+      accessibilityLabel={`${merchantDisplayName(expense.merchant, info?.title ?? expense.category)}, ${info?.title ?? expense.category}`}
       onPress={onPress}
       style={[styles.transaction, { backgroundColor: ts.bg.surface, borderColor: ts.raw.outline }]}
     >
@@ -820,7 +841,7 @@ function TransactionRow({
         <View style={styles.transactionText}>
           <View style={styles.transactionTitleRow}>
             <Text style={[styles.transactionTitle, { color: ts.raw.onSurface }]} numberOfLines={1}>
-              {expense.merchant}
+              {merchantDisplayName(expense.merchant, info?.title ?? expense.category)}
             </Text>
             {expense.scanned === 1 ? (
               <View style={[styles.ocrBadge, { backgroundColor: ts.bg.primary10 }]}>
@@ -923,8 +944,15 @@ const styles = StyleSheet.create({
   },
   budgetPillText: { ...Typography.micro, fontFamily: 'Manrope_600SemiBold' },
   amountRow: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.s2, marginTop: Spacing.s1 },
+  // Two column hero balance: the outflow total on the left, the real inflow and net on
+  // the right, so neither half of the gradient card is dead space at any width. The
+  // columns wrap at 320pt rather than squeezing the amount below a readable size.
+  balanceRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end', justifyContent: 'space-between', gap: Spacing.s4, marginTop: Spacing.s1 },
+  balancePrimary: { flexGrow: 1, flexShrink: 1, flexBasis: 180, minWidth: 0 },
+  balanceSecondary: { alignItems: 'flex-end', gap: 2, flexShrink: 0, maxWidth: '100%' },
+  balanceNetLabel: { marginTop: Spacing.s1 },
+  balanceNetValue: { fontFamily: 'Manrope_700Bold' },
   amount: { ...Typography.displayLg, color: Colors.white, letterSpacing: -0.5, flexShrink: 1 },
-  currencyCode: { ...Typography.labelMd, color: 'rgba(233,213,255,0.9)', fontFamily: 'Manrope_500Medium' },
   summaryRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -991,7 +1019,8 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.s3,
     gap: Spacing.s2,
   },
-  sectionTitleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s2, flexShrink: 1, minWidth: 0 },
+  sectionTitleRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s2, flex: 1, minWidth: 0 },
+  recapAction: { flexShrink: 0 },
   sectionTitle: { ...Typography.labelBold },
   sectionMeta: { ...Typography.micro },
   // Category chip, sized so a name is never hidden. 96pt wide by at least 64pt

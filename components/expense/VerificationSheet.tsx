@@ -25,6 +25,8 @@ import { useSheetDragToDismiss } from '../../hooks/useSheetDragToDismiss';
 import { ScannedReceipt } from '../../types/gemini';
 import type { CaptureSource } from '../../data';
 import { formatCurrency, getCurrencyPrefix, resolveCurrency } from '../../utils/currency';
+import { incomeDisplayName, merchantDisplayName } from '../../utils/displayName';
+import type { VoiceDraftItem } from '../../ai/voiceCapture';
 import { PeachButton } from '../ui/PeachButton';
 import { CategoryPickerSheet, type CaptureCategory } from '../capture/CategoryPickerSheet';
 import { databaseService } from '../../services/DatabaseService';
@@ -50,13 +52,14 @@ const humanizeCategory = (id: string): string =>
     .trim()
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 
-// The confirm gate, extracted so the merchant rule is unit testable without
-// rendering the sheet. A scanned product legitimately has no merchant, because a
-// product photograph has no store name, so the merchant is required only for a
-// manual entry that has not been filled in yet (BUG-09-14). Scan and share
-// callers leave `source` unset, which is the scanned behaviour: the candidate is
-// confirmable with an empty merchant, and the empty value is passed through
-// as-is rather than replaced with a placeholder.
+// The confirm gate, extracted so the amount and category rules are unit testable
+// without rendering the sheet.
+//
+// Phase 21 M4 (Issue 6, D2): the manual entry form now treats Merchant as optional,
+// so no capture source requires one. A scanned product legitimately has no store
+// name, and a manual entry may be an unnamed cash purchase. The merchant flag stays
+// on the contract because the sheet renders the field's Optional label from it; the
+// amount and category rules below are unchanged and still block a confirm.
 export interface VerificationGateInput {
   source?: CaptureSource;
   merchant: string;
@@ -75,7 +78,7 @@ export interface VerificationGate {
 }
 
 export function resolveVerificationGate(input: VerificationGateInput): VerificationGate {
-  const merchantRequired = input.source === 'manual';
+  const merchantRequired = false;
   const merchantError = merchantRequired && input.merchant.trim().length === 0;
   const amountError = !(input.total > 0);
   const categoryError = input.categoryId.trim().length === 0;
@@ -96,7 +99,7 @@ interface VerificationSheetProps {
   onConfirm: (data: ScannedReceipt[]) => void | Promise<void>;
   onCancel: () => void;
   /** Source context only changes the header badge; the sheet identity is shared. */
-  origin?: 'scan' | 'share';
+  origin?: 'scan' | 'share' | 'voice';
   /**
    * Where the candidate came from. A manual entry must supply a merchant; a
    * scanned product must not, because a product photograph has no store name.
@@ -107,6 +110,16 @@ interface VerificationSheetProps {
   imageUri?: string | null;
   /** Re-runs extraction. Omit to hide the affordance. */
   onRetry?: () => void;
+  /**
+   * Phase 21 M7 (Issue 11). `receipt` is the scan/share review this sheet has always
+   * been. `voice` reviews spoken drafts in the same surface, because a second review
+   * component would be a second implementation of the same contract.
+   */
+  variant?: 'receipt' | 'voice';
+  /** Drafts under review when `variant` is `voice`. */
+  voiceDrafts?: VoiceDraftItem[];
+  /** Runs after the user confirms a voice batch. The caller performs the writes. */
+  onVoiceConfirmed?: (drafts: VoiceDraftItem[]) => void;
 }
 
 export const VerificationSheet: React.FC<VerificationSheetProps> = ({
@@ -118,6 +131,9 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
   source,
   imageUri = null,
   onRetry,
+  variant = 'receipt',
+  voiceDrafts,
+  onVoiceConfirmed,
 }) => {
   const ts = useThemeStyles();
   const insets = useSafeAreaInsets();
@@ -129,6 +145,10 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
   const [categories, setCategories] = useState<CaptureCategory[]>([]);
   const [isCategoryPickerOpen, setCategoryPickerOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  // Voice variant state. Kept separate from `items` so the receipt flow is untouched.
+  const [drafts, setDrafts] = useState<VoiceDraftItem[]>([]);
+  const [voiceCategoryIndex, setVoiceCategoryIndex] = useState<number | null>(null);
+  const isVoice = variant === 'voice';
   const [confirmClose, setConfirmClose] = useState(false);
   const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
@@ -158,6 +178,16 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
       if (resetTimer) clearTimeout(resetTimer);
     };
   }, [isVisible, data]);
+
+  // Voice drafts are seeded on the opening edge, from the caller's reviewed batch.
+  useEffect(() => {
+    if (!isVisible || !isVoice) return;
+    const timer = setTimeout(() => {
+      setDrafts(voiceDrafts ? voiceDrafts.map(draft => ({ ...draft })) : []);
+      setVoiceCategoryIndex(null);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isVisible, isVoice, voiceDrafts]);
 
   // Category titles live in the data layer, not in the sheet. Load once per open.
   useEffect(() => {
@@ -206,8 +236,14 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
     return { id: selectedCategoryId, title: selectedCategoryId ? humanizeCategory(selectedCategoryId) : '' };
   }, [categories, selectedCategoryId]);
 
+  const voiceCurrency = resolveCurrency(drafts[0]?.currency, drafts[0]?.currency);
+  const voiceCategoryTitle = useCallback((id: string) => {
+    const match = categories.find(category => category.id === id);
+    return match?.title ?? humanizeCategory(id);
+  }, [categories]);
+
   const merchant = items[0]?.merchant ?? '';
-  const { merchantError, amountError, categoryError, canConfirm } = resolveVerificationGate({
+  const { merchantRequired, amountError, categoryError, canConfirm } = resolveVerificationGate({
     source,
     merchant,
     total,
@@ -215,6 +251,34 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
     itemCount: items.length,
     saving,
   });
+
+  // Voice gate: every draft needs a real amount and a real category. A draft with
+  // neither is not confirmable, and nothing here can save on its own.
+  const voiceTotal = useMemo(
+    () => drafts.reduce((sum, draft) => sum + (Number.isFinite(draft.amount) ? draft.amount : 0), 0),
+    [drafts],
+  );
+  const voiceConfirmable = !saving
+    && drafts.length > 0
+    && drafts.every(draft => Number.isFinite(draft.amount) && draft.amount > 0 && draft.category.trim().length > 0);
+
+  const updateVoiceDraft = useCallback((index: number, patch: Partial<VoiceDraftItem>) => {
+    setDrafts(current => current.map((draft, i) => (i === index ? { ...draft, ...patch } as VoiceDraftItem : draft)));
+  }, []);
+
+  const removeVoiceDraft = useCallback((index: number) => {
+    setDrafts(current => current.filter((_, i) => i !== index));
+  }, []);
+
+  const handleVoiceConfirm = useCallback(async () => {
+    if (!voiceConfirmable) return;
+    setSaving(true);
+    try {
+      await onVoiceConfirmed?.(drafts);
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  }, [drafts, onVoiceConfirmed, voiceConfirmable]);
 
   const updateItem = useCallback((index: number, patch: Partial<ScannedReceipt>) => {
     setItems((current) => current.map((item, i) => (i === index ? { ...item, ...patch } : item)));
@@ -279,7 +343,7 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
 
   if (!isVisible && items.length === 0) return null;
 
-  const originLabel = origin === 'share' ? 'Shared image' : 'Camera scan';
+  const originLabel = origin === 'share' ? 'Shared image' : origin === 'voice' ? 'Voice note' : 'Camera scan';
 
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents={isVisible ? 'auto' : 'none'}>
@@ -317,12 +381,16 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
               <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.s3 }}>
                 <View style={{ flexShrink: 1 }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: Spacing.s2, flexWrap: 'wrap' }}>
-                    <Text style={[Typography.headlineMd, { color: ts.text.onSurface }]}>Verify Transaction</Text>
+                    <Text style={[Typography.headlineMd, { color: ts.text.onSurface }]}>
+                      {isVoice ? 'Verify Voice Drafts' : 'Verify Transaction'}
+                    </Text>
                     <View style={{ paddingHorizontal: Spacing.s2, paddingVertical: 2, borderRadius: Radii.full, backgroundColor: ts.bg.primary10, borderWidth: 1, borderColor: ts.border.primary20 }}>
                       <Text style={[Typography.micro, { color: ts.text.primary, textTransform: 'uppercase' }]}>{originLabel}</Text>
                     </View>
                   </View>
-                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, marginTop: 2 }]}>Verify parsed AI extraction before commit</Text>
+                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, marginTop: 2 }]}>
+                    {isVoice ? 'Review each spoken draft before anything is saved' : 'Verify parsed AI extraction before commit'}
+                  </Text>
                 </View>
                 {confidence !== null ? (
                   <View
@@ -349,7 +417,97 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
               </View>
             ) : null}
 
-            {/* Scrollable body */}
+            {/* Voice body. Same sheet, same confirm gate shape, a different draft shape. */}
+            {isVoice ? (
+              <ScrollView
+                style={{ flexShrink: 1, maxHeight: bodyMaxHeight }}
+                contentContainerStyle={{ paddingHorizontal: Spacing.s5, paddingVertical: Spacing.s3, gap: Spacing.s3 }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={false}
+              >
+                <View style={{ padding: Spacing.s3, borderRadius: Radii.md, backgroundColor: ts.bg.primary5, borderWidth: 1, borderColor: ts.border.primary20 }}>
+                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, textTransform: 'uppercase', marginBottom: Spacing.s1 }]}>
+                    {drafts.length} {drafts.length === 1 ? 'draft' : 'drafts'} to review
+                  </Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit style={[Typography.headlineSm, { color: ts.text.onSurface }]}>
+                    {formatCurrency(voiceTotal, voiceCurrency)}
+                  </Text>
+                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, marginTop: Spacing.s1 }]}>
+                    Nothing is saved until you confirm.
+                  </Text>
+                </View>
+
+                {drafts.map((draft, index) => {
+                  const isIncomeDraft = draft.kind === 'income';
+                  const draftLabel = isIncomeDraft
+                    ? incomeDisplayName(draft.sourceName, voiceCategoryTitle(draft.category))
+                    : merchantDisplayName(draft.merchant, voiceCategoryTitle(draft.category));
+                  const draftAmount = Number.isFinite(draft.amount) ? draft.amount : 0;
+                  return (
+                    <View
+                      key={`${draft.kind}-${index}`}
+                      style={{ padding: Spacing.s3, borderRadius: Radii.md, backgroundColor: ts.bg.low, borderWidth: 1, borderColor: ts.border.subtle, gap: Spacing.s2 }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.s2 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: Spacing.s2, flexShrink: 1, minWidth: 0 }}>
+                          <View style={{ paddingHorizontal: Spacing.s2, paddingVertical: 1, borderRadius: Radii.full, backgroundColor: isIncomeDraft ? ts.raw.successContainer : ts.bg.primary10 }}>
+                            <Text style={[Typography.micro, { color: isIncomeDraft ? ts.raw.successText : ts.text.primary, textTransform: 'uppercase' }]}>
+                              {isIncomeDraft ? 'Income' : 'Expense'}
+                            </Text>
+                          </View>
+                          <Text numberOfLines={1} style={[Typography.labelMd, { color: ts.text.onSurface, fontFamily: 'Manrope_700Bold', flexShrink: 1 }]}>
+                            {draftLabel}
+                          </Text>
+                        </View>
+                        <Text numberOfLines={1} adjustsFontSizeToFit style={[Typography.labelBold, { color: ts.text.onSurface, flexShrink: 0 }]}>
+                          {formatCurrency(draftAmount, draft.currency || voiceCurrency)}
+                        </Text>
+                      </View>
+
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.s2 }}>
+                        <View style={{ flexShrink: 1, minWidth: 0 }}>
+                          <Text numberOfLines={1} style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>
+                            {voiceCategoryTitle(draft.category)} - {format(new Date(draft.date), 'MMM dd, HH:mm')}
+                          </Text>
+                          {draft.uncertainFields.length > 0 ? (
+                            <Text numberOfLines={1} style={[Typography.micro, { color: ts.raw.warningContainerText }]}>
+                              Checked: {draft.uncertainFields.join(', ')}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: Spacing.s1, flexShrink: 0 }}>
+                          <TouchableOpacity
+                            onPress={() => setVoiceCategoryIndex(index)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Change category for ${draftLabel}`}
+                            hitSlop={8}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: Spacing.s1, minHeight: 44, paddingHorizontal: Spacing.s2 }}
+                          >
+                            <Text style={[Typography.micro, { color: ts.text.primary }]}>Category</Text>
+                            <ChevronRight size={12} color={ts.text.primary} />
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            onPress={() => removeVoiceDraft(index)}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove ${draftLabel}`}
+                            hitSlop={8}
+                            style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+                          >
+                            <Trash2 size={16} color={ts.text.error} />
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+
+                {drafts.length === 0 ? (
+                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, textAlign: 'center' }]}>
+                    Nothing left to review. Close this sheet to record the note again.
+                  </Text>
+                ) : null}
+              </ScrollView>
+            ) : (
             <ScrollView
               style={{ flexShrink: 1, maxHeight: bodyMaxHeight }}
               contentContainerStyle={{ paddingHorizontal: Spacing.s5, paddingVertical: Spacing.s3, gap: Spacing.s3 }}
@@ -404,9 +562,9 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
               <View style={{ padding: Spacing.s3, borderRadius: Radii.sm, backgroundColor: ts.bg.low, borderWidth: 1, borderColor: ts.border.subtle }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: Spacing.s1 }}>
                   <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, textTransform: 'uppercase' }]}>Merchant Name</Text>
-                  <TouchableOpacity onPress={() => handleMerchantChange('')} accessibilityRole="button" accessibilityLabel="Clear merchant name" hitSlop={8} style={{ minHeight: 44, justifyContent: 'center' }}>
-                    <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>Clear</Text>
-                  </TouchableOpacity>
+                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>
+                    {merchantRequired ? 'Required' : 'Optional'}
+                  </Text>
                 </View>
                 <TextInput
                   value={merchant}
@@ -415,12 +573,9 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
                   placeholderTextColor={ts.text.onSurfaceVariant}
                   selectionColor={ts.raw.primary}
                   returnKeyType="done"
-                  accessibilityLabel="Merchant name"
-                  style={[Typography.labelMd, { color: ts.text.onSurface, backgroundColor: ts.raw.surface, borderWidth: 1, borderColor: merchantError ? ts.text.error : ts.border.card, borderRadius: Radii.sm, paddingHorizontal: Spacing.s3, paddingVertical: Spacing.s2, minHeight: 44 }]}
+                  accessibilityLabel="Merchant name, optional"
+                  style={[Typography.labelMd, { color: ts.text.onSurface, backgroundColor: ts.raw.surface, borderWidth: 1, borderColor: ts.border.card, borderRadius: Radii.sm, paddingHorizontal: Spacing.s3, paddingVertical: Spacing.s2, minHeight: 44 }]}
                 />
-                {merchantError ? (
-                  <Text style={[Typography.micro, { color: ts.text.error, marginTop: Spacing.s1 }]}>Merchant name cannot be empty</Text>
-                ) : null}
               </View>
 
               {/* Date & category */}
@@ -499,13 +654,19 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
               </View>
             </ScrollView>
 
+            )}
+
             {/* Actions */}
             <View style={{ padding: Spacing.s4, paddingBottom: Math.max(Spacing.s4, insets.bottom), borderTopWidth: 1, borderTopColor: ts.border.subtle, gap: Spacing.s2 }}>
               <PeachButton
-                title={saving ? 'Checking Ledger...' : `Confirm & Save (${formatCurrency(total, currency)})`}
-                onPress={handleConfirm}
-                variant={canConfirm ? 'primary' : 'disabled'}
-                disabled={!canConfirm}
+                title={saving
+                  ? 'Checking Ledger...'
+                  : isVoice
+                    ? `Confirm & Save (${drafts.length} ${drafts.length === 1 ? 'draft' : 'drafts'})`
+                    : `Confirm & Save (${formatCurrency(total, currency)})`}
+                onPress={() => { if (isVoice) { void handleVoiceConfirm(); return; } void handleConfirm(); }}
+                variant={(isVoice ? voiceConfirmable : canConfirm) ? 'primary' : 'disabled'}
+                disabled={isVoice ? !voiceConfirmable : !canConfirm}
                 isLoading={saving}
                 size="xl"
                 fullWidth
@@ -530,6 +691,20 @@ export const VerificationSheet: React.FC<VerificationSheetProps> = ({
         onSelect={handleSelectCategory}
         onClose={() => setCategoryPickerOpen(false)}
       />
+
+      {isVoice ? (
+        <CategoryPickerSheet
+          visible={voiceCategoryIndex !== null}
+          categories={categories}
+          selectedId={voiceCategoryIndex !== null ? drafts[voiceCategoryIndex]?.category : undefined}
+          flowType={voiceCategoryIndex !== null && drafts[voiceCategoryIndex]?.kind === 'income' ? 'income' : 'expense'}
+          onSelect={(category) => {
+            if (voiceCategoryIndex !== null) updateVoiceDraft(voiceCategoryIndex, { category: category.id });
+            setVoiceCategoryIndex(null);
+          }}
+          onClose={() => setVoiceCategoryIndex(null)}
+        />
+      ) : null}
 
       <RNModal visible={confirmClose} transparent animationType="fade" onRequestClose={() => setConfirmClose(false)}>
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: Spacing.s7, backgroundColor: ts.bg.overlay }}>

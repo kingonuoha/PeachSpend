@@ -1,8 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  AccessibilityInfo,
   Animated,
-  Easing,
   Pressable,
   PressableProps,
   StyleProp,
@@ -10,34 +8,19 @@ import {
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
 
+import { Motion } from '../../constants/motion';
+import { useReduceMotion } from '../../hooks/useReduceMotion';
+
 // Shared press primitive for custom (non-PeachButton) touch surfaces. The S-02
-// canonical pair applies a `tap-bounce` scale(0.96) over 150ms to every
+// canonical pair applies a `tap-bounce` scale over one press duration to every
 // interactive surface, so cards, chips and icon controls use the same motion
 // instead of forking a pressed treatment per screen.
-const PRESS_SCALE = 0.96;
-const PRESS_DURATION = 150;
+//
+// Phase 21 M1: the scale and the timing come from `constants/motion.ts`, and
+// reduce motion comes from the single shared store in `hooks/useReduceMotion.ts`
+// rather than a per-instance AccessibilityInfo listener.
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
-
-// Mirrors PeachButton's reduce-motion handling so a device with "reduce motion"
-// on gets the press without the scale animation.
-function useReduceMotion() {
-  const [reduceMotion, setReduceMotion] = useState(false);
-
-  useEffect(() => {
-    let active = true;
-    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
-      if (active) setReduceMotion(value);
-    });
-    const subscription = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
-    return () => {
-      active = false;
-      subscription.remove();
-    };
-  }, []);
-
-  return reduceMotion;
-}
 
 export interface ScalePressableProps extends Omit<PressableProps, 'style'> {
   children: React.ReactNode;
@@ -66,9 +49,8 @@ export const ScalePressable: React.FC<ScalePressableProps> = ({
       return;
     }
     Animated.timing(scale, {
+      ...Motion.timing.press,
       toValue,
-      duration: PRESS_DURATION,
-      easing: Easing.inOut(Easing.ease),
       useNativeDriver: true,
     }).start();
   };
@@ -78,7 +60,7 @@ export const ScalePressable: React.FC<ScalePressableProps> = ({
       {...props}
       disabled={disabled}
       onPressIn={(event) => {
-        animate(PRESS_SCALE);
+        animate(Motion.pressScale);
         onPressIn?.(event);
       }}
       onPressOut={(event) => {

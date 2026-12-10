@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { Gesture } from 'react-native-gesture-handler';
 import {
-  Easing,
   Extrapolation,
   interpolate,
   useAnimatedStyle,
@@ -12,13 +11,15 @@ import {
 import { scheduleOnRN } from 'react-native-worklets';
 import * as Haptics from 'expo-haptics';
 
-// Sheet motion values from POLISH.md Section 4. constants/animations.ts defines
-// mass/stiffness springs, not the duration-based sheet spring the recipe uses, so
-// the canonical sheet values live here once for every sheet.
-const EASE_SHEET = Easing.bezier(0.32, 0.72, 0, 1);
-const EASE_OUT = Easing.bezier(0.23, 1, 0.32, 1);
-const ENTER_DURATION = 300;
-const EXIT_DURATION = 200;
+import { Motion } from '../constants/motion';
+
+// Sheet motion values. Phase 21 M1 moved the durations, curves and springs into
+// `constants/motion.ts` so a sheet, a pressable and the tab bar share one
+// vocabulary instead of each restating its own numbers.
+const ENTER_DURATION = Motion.duration.sheetEnter;
+const EXIT_DURATION = Motion.duration.sheetExit;
+const EASE_SHEET = Motion.easing.enter;
+const EASE_OUT = Motion.easing.exit;
 const SNAP_BACK_SPRING = { duration: 400, dampingRatio: 0.8 } as const;
 const DISMISS_SPRING = { duration: 300, dampingRatio: 0.8, overshootClamping: true } as const;
 // Fraction of the sheet travel that commits a dismiss. Velocity can commit sooner.

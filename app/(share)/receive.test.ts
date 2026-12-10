@@ -56,6 +56,27 @@ vi.mock('@react-native-community/netinfo', () => ({
   default: { fetch: vi.fn(async () => ({ isConnected: true, isInternetReachable: true })) },
 }));
 vi.mock('../../hooks/useThemeStyles', () => ({ useThemeStyles: () => ({ isDark: false }) }));
+// Phase 21 M1: the shared ScalePressable now reads its press physics from
+// constants/motion.ts, which takes its easing curves from Reanimated. This suite
+// renders the share screen without a Reanimated runtime, so the module is stubbed
+// with the shapes the motion presets touch.
+vi.mock('react-native-reanimated', () => {
+  const identity = (t: number) => t;
+  const easing = {
+    cubic: identity,
+    linear: identity,
+    inOut: () => identity,
+    in: () => identity,
+    out: () => identity,
+    bezier: () => identity,
+  };
+  return {
+    __esModule: true,
+    default: { View: () => null },
+    Easing: easing,
+    useReducedMotion: () => false,
+  };
+});
 vi.mock('../../components/ui/PeachButton', () => ({ PeachButton: () => null }));
 vi.mock('../../components/capture/AIProcessingOverlay', () => ({ AIProcessingOverlay: () => null }));
 vi.mock('../../components/expense/VerificationSheet', () => ({ VerificationSheet: () => null }));

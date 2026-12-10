@@ -12,7 +12,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
-import { ArrowDown, ArrowUp, BarChart3, Check, Minus, Sparkles, Star, X } from 'lucide-react-native';
+import { ArrowDown, ArrowUp, BarChart3, Check, ChevronDown, Minus, Sparkles, Star, X } from 'lucide-react-native';
 
 import { CategoryTints, Colors, Gradients, Radii, Spacing, Typography } from '../constants/tokens';
 import { useThemeStyles } from '../hooks/useThemeStyles';
@@ -21,17 +21,26 @@ import { LuminousCard } from '../components/ui/LuminousCard';
 import { ScalePressable } from '../components/ui/ScalePressable';
 import { Skeleton } from '../components/ui/Skeleton';
 import { PeachButton } from '../components/ui/PeachButton';
+import { DateRangePicker } from '../components/ui/DateRangePicker';
+import {
+  DurationFilterSheet,
+  durationLabel,
+  recapHeadline,
+  recapPeriodLabel,
+} from '../components/ui/DurationFilterSheet';
 import { CategoryGlyph } from '../components/capture/CategoryGlyph';
 import { useSpendingRecap } from '../hooks/useSpendingRecap';
+import { resolveRecapBucketStyle } from '../data/RecapDataService';
 import type {
   SpendingRecapAffirmation,
   SpendingRecapCadence,
+  SpendingRecapBucketStyle,
   SpendingRecapDirection,
   SpendingRecapHighlight,
   SpendingRecapSeriesPoint,
 } from '../data/RecapContracts';
+import type { InsightTimeframe } from '../data/InsightContracts';
 import type { SpendingRecapRouteContract } from '../data/contracts';
-import type { HomePeriod } from '../data/HomeContracts';
 import { formatCurrency } from '../utils/currency';
 
 const GRADIENT_START = { x: 0.33, y: 0 };
@@ -58,6 +67,13 @@ function parseCadence(value: string | string[] | undefined): SpendingRecapCadenc
   return raw === 'monthly' ? 'monthly' : 'weekly';
 }
 
+// The legacy `cadence` route param still arrives from Home, Insights, Profile and
+// notifications. `monthly` becomes the current calendar month and `weekly` the
+// current calendar week, exactly as before Phase 21 added the other six durations.
+function parseTimeframe(cadence: SpendingRecapCadence): InsightTimeframe {
+  return cadence === 'monthly' ? 'month' : 'week';
+}
+
 // One source for the three non-ready read states, so the rendered card and the
 // screen-reader announcement can never drift apart (POLISH Section 7).
 const EMPTY_STATE_COPY = {
@@ -73,23 +89,18 @@ const FAILURE_STATE_COPY = {
   message: 'Something went wrong building this recap.',
 } as const;
 
-function formatPeriodLabel(cadence: SpendingRecapCadence, period: HomePeriod): string {
-  const start = new Date(period.start);
-  if (cadence === 'monthly') {
-    return start.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
-  }
-  const end = new Date(period.end);
-  const startLabel = start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  const endLabel = end.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  return `${startLabel} to ${endLabel}`;
+function formatCadenceLabel(bucketStyle: SpendingRecapBucketStyle): string {
+  if (bucketStyle === 'day') return 'Day-by-Day Cadence';
+  if (bucketStyle === 'week') return 'Week-by-Week Cadence';
+  return 'Month-by-Month Cadence';
 }
 
-function heroHeadline(cadence: SpendingRecapCadence, amount: string, period: HomePeriod): string {
-  if (cadence === 'monthly') {
-    const month = new Date(period.start).toLocaleDateString(undefined, { month: 'long' });
-    return `You spent ${amount} in ${month}.`;
-  }
-  return `You spent ${amount} this week.`;
+// The eyebrow line on the hero. It names the granularity the micro chart uses, so
+// the reader knows whether a bar is a day, a week or a month before reading it.
+function cadenceSubtitle(bucketStyle: SpendingRecapBucketStyle): string {
+  if (bucketStyle === 'day') return 'Daily Flow';
+  if (bucketStyle === 'week') return 'Weekly Flow';
+  return 'Monthly Rhythm';
 }
 
 function deltaLabel(
@@ -366,8 +377,23 @@ export default function SpendingRecapScreen() {
   const params = useLocalSearchParams<{ origin?: string; cadence?: string }>();
 
   const origin = parseOrigin(params.origin);
-  const cadence = parseCadence(params.cadence);
+  const routeCadence = parseCadence(params.cadence);
   const originInfo = ORIGINS[origin];
+
+  // Phase 21 M2 (Issue 1). The duration starts from the legacy route cadence so a
+  // pre Phase 21 link opens the same window it always did, then belongs to the user.
+  // The old static pill is now a real selector over the same eight presets Insights
+  // uses, sharing one sheet and one date range picker.
+  const [timeframe, setTimeframe] = useState<InsightTimeframe>(() => parseTimeframe(routeCadence));
+  const [customRange, setCustomRange] = useState<{ start: number; end: number } | null>(null);
+  const [durationSheetVisible, setDurationSheetVisible] = useState(false);
+  const [datePickerVisible, setDatePickerVisible] = useState(false);
+
+  const query = useMemo(() => (
+    timeframe === 'custom' && customRange
+      ? { timeframe, customStart: customRange.start, customEnd: customRange.end }
+      : { timeframe }
+  ), [timeframe, customRange]);
 
   // Selection haptics follow the app's existing selection convention (the
   // onboarding dots and currency pills both call selectionAsync), so a bucket pick
@@ -378,11 +404,30 @@ export default function SpendingRecapScreen() {
     setSelectedBar(current => (current === index ? null : index));
   }, []);
 
-  const { read, categoryMeta, loading, refreshing, retry } = useSpendingRecap(cadence);
+  const { read, categoryMeta, loading, refreshing, retry } = useSpendingRecap(query);
 
   const pricesVisible = settings.prices_visible !== 'false';
   const snapshot = read?.state === 'ready' ? read.snapshot : null;
   const currency = snapshot?.currency ?? settingsCurrency;
+
+  const onSelectTimeframe = useCallback((next: InsightTimeframe) => {
+    setDurationSheetVisible(false);
+    if (next === 'custom') {
+      // The picker opens seeded with the current custom window when there is one, so
+      // re-picking an adjacent range does not start from scratch.
+      setDatePickerVisible(true);
+      return;
+    }
+    setSelectedBar(null);
+    setTimeframe(next);
+  }, []);
+
+  const onApplyCustomRange = useCallback((start: Date, end: Date) => {
+    setDatePickerVisible(false);
+    setSelectedBar(null);
+    setCustomRange({ start: start.getTime(), end: end.getTime() });
+    setTimeframe('custom');
+  }, []);
 
   // The dismiss is a read-only return: back when a stack exists, otherwise an
   // explicit origin replace for a direct notification/foreign arrival.
@@ -404,9 +449,12 @@ export default function SpendingRecapScreen() {
       : CategoryTints.other;
     const tintPair = ts.isDark ? tint.dark : tint.light;
     const sharePct = category ? Math.max(0, Math.min(100, Math.round(category.share * 100))) : 0;
+    // The bucket style comes from the data layer's own resolver, so the chart title
+    // and the peak caption describe the bars that were actually built.
+    const bucketStyle = resolveRecapBucketStyle(snapshot.timeframe, snapshot.period);
     const peak = snapshot.series.find(point => point.isPeak) ?? null;
     const peakCaption = peak
-      ? (cadence === 'monthly' ? `Peak in ${peak.label}` : `Peak on ${peak.label}`)
+      ? (bucketStyle === 'day' ? `Peak on ${peak.label}` : `Peak in ${peak.label}`)
       : null;
     // Screen-reader summary for the micro chart, since the bar values are drawn
     // shapes rather than text. The amount is omitted when prices are hidden.
@@ -451,13 +499,15 @@ export default function SpendingRecapScreen() {
         ? `${category.transactionCount} ${category.transactionCount === 1 ? 'transaction' : 'transactions'}`
         : '',
       contextText: contextParts.join(' '),
-      headlineText: heroHeadline(cadence, spentText, snapshot.period),
+      headlineText: recapHeadline(snapshot.timeframe, spentText),
       deltaText: deltaLabel(snapshot.comparativeHighlight, currency, pricesVisible),
       inflowSub: snapshot.totalEarned > 0 ? 'Income recorded' : 'No inflow logged',
       affirmation: affirmationCopy(snapshot.affirmation),
-      periodLabel: formatPeriodLabel(cadence, snapshot.period),
+      periodLabel: recapPeriodLabel(snapshot.timeframe, snapshot.period),
+      chartTitle: formatCadenceLabel(bucketStyle),
+      cadenceSub: cadenceSubtitle(bucketStyle),
     };
-  }, [snapshot, categoryMeta, cadence, currency, pricesVisible, ts.isDark]);
+  }, [snapshot, categoryMeta, currency, pricesVisible, ts.isDark]);
 
   // A spending increase is a caution, not a brand accent (audit Screen 3 line 191:
   // the up direction used the primary purple, which reads as a reward). The warning
@@ -511,12 +561,21 @@ export default function SpendingRecapScreen() {
     >
       <View style={styles.headerInner}>
         <View style={styles.headerLeft}>
-          <View style={[styles.cadencePill, { backgroundColor: ts.raw.purple100 }]}>
+          {/* The pill is the selector. It states the active duration and opens the
+              shared DurationFilterSheet, so the duration is never a read-only label. */}
+          <ScalePressable
+            accessibilityRole="button"
+            accessibilityLabel={`Change recap duration, currently ${durationLabel(timeframe)}`}
+            onPress={() => setDurationSheetVisible(true)}
+            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+            style={[styles.cadencePill, { backgroundColor: ts.raw.purple100 }]}
+          >
             <View style={[styles.cadenceDot, { backgroundColor: ts.raw.primary }]} />
             <Text style={[Typography.micro, styles.uppercase, { color: ts.raw.primary }]} numberOfLines={1}>
-              {cadence === 'monthly' ? 'Monthly Recap' : 'Weekly Recap'}
+              {durationLabel(timeframe)}
             </Text>
-          </View>
+            <ChevronDown size={12} color={ts.raw.primary} />
+          </ScalePressable>
           {periodLabel ? (
             <Text style={[Typography.micro, styles.flexShrink, { color: ts.raw.onSurfaceVariant }]} numberOfLines={1}>
               {periodLabel}
@@ -622,7 +681,7 @@ export default function SpendingRecapScreen() {
               </Text>
             </View>
             <Text style={[Typography.micro, { color: ts.raw.onSurfaceVariant }]} numberOfLines={1}>
-              {cadence === 'monthly' ? '30-Day Cycle' : '7-Day Flow'}
+              {view.cadenceSub}
             </Text>
           </View>
 
@@ -757,7 +816,7 @@ export default function SpendingRecapScreen() {
               <View style={styles.eyebrowLeft}>
                 <BarChart3 size={16} color={ts.raw.primary} />
                 <Text style={[Typography.captionBold, { color: ts.raw.onSurface }]} numberOfLines={1}>
-                  {cadence === 'monthly' ? 'Week-by-Week Cadence' : 'Day-by-Day Cadence'}
+                  {view.chartTitle}
                 </Text>
               </View>
               <Text style={[Typography.micro, styles.flexShrink, { color: ts.raw.onSurfaceVariant }]} numberOfLines={1}>
@@ -813,6 +872,26 @@ export default function SpendingRecapScreen() {
         onDismiss={dismiss}
         theme={ts}
         insets={insets}
+      />
+
+      {/* One shared duration selector, the same component Insights renders. */}
+      <DurationFilterSheet
+        visible={durationSheetVisible}
+        activeKey={timeframe}
+        onSelect={onSelectTimeframe}
+        onClose={() => setDurationSheetVisible(false)}
+        title="Recap Duration"
+        subtitle="Choose the period this recap covers"
+      />
+
+      {/* Custom ranges reuse the app's one range picker, seeded from the active
+          window so reopening shows what is currently on screen. */}
+      <DateRangePicker
+        visible={datePickerVisible}
+        startDate={customRange ? new Date(customRange.start) : null}
+        endDate={customRange ? new Date(customRange.end) : null}
+        onApply={onApplyCustomRange}
+        onClose={() => setDatePickerVisible(false)}
       />
     </View>
   );

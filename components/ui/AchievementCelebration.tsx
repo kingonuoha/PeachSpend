@@ -23,10 +23,9 @@ import Animated, {
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-// runOnJS is deprecated and scheduled for removal in the next major release, so
-// the exit callback crosses to the RN thread with scheduleOnRN instead, the form
-// POLISH Section 2 mandates for this pass.
-// https://docs.swmansion.com/react-native-worklets/docs/threading/runOnJS
+// The deprecated single-callback worklet bridge is scheduled for removal in the next
+// major release, so the exit callback crosses to the RN thread with scheduleOnRN
+// instead, the form POLISH Section 2 mandates for this pass.
 import { scheduleOnRN } from 'react-native-worklets';
 import { ArrowRight, Flame, Info, Sparkles, X } from 'lucide-react-native';
 

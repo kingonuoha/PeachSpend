@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -10,7 +12,6 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { ArrowLeft, Check, FolderOpen, Info, Pencil, Plus, ShieldCheck, X } from 'lucide-react-native';
@@ -184,18 +185,9 @@ export default function ManageCategoriesScreen() {
   const { settings, getCurrencySymbol } = useSettings();
   const { height } = useWindowDimensions();
   const reduceMotion = useReduceMotion();
-  // Surface 7 keyboard avoidance. Replaces KeyboardAvoidingView with the same padding
-  // math, but measured and applied on the UI thread so the category sheet tracks the
-  // keyboard without waiting on a JS bridge frame. Applies on both platforms: per the
-  // Reanimated docs, while useAnimatedKeyboard is mounted it disables Android's default
-  // window resize for the whole app, so Android gets no system resize and this padding
-  // is the only keyboard handling. With the keyboard closed the height is 0, so the
-  // resting layout is unchanged.
-  const keyboard = useAnimatedKeyboard();
-  const keyboardPaddingStyle = useAnimatedStyle(() => ({
-    paddingBottom: keyboard.height.get(),
-  }));
-
+  // Surface 7 keyboard avoidance. A plain KeyboardAvoidingView on iOS padding,
+  // with Android left to its own window resize. The Reanimated keyboard hook this
+  // replaces disabled Android's native resize for the whole app while mounted.
   const [categories, setCategories] = useState<CategoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -529,7 +521,7 @@ export default function ManageCategoriesScreen() {
         animationType={reduceMotion ? 'none' : 'slide'}
         onRequestClose={closeEditor}
       >
-        <Animated.View style={[styles.modalRoot, keyboardPaddingStyle]}>
+        <KeyboardAvoidingView style={styles.modalRoot} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable
             onPress={closeEditor}
             accessibilityRole="button"
@@ -781,7 +773,7 @@ export default function ManageCategoriesScreen() {
               </>
             ) : null}
           </View>
-        </Animated.View>
+        </KeyboardAvoidingView>
       </Modal>
     </SafeAreaView>
   );

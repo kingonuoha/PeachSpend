@@ -3,7 +3,7 @@
     "name": "PeachSpend",
     "slug": "PeachSpend",
     "owner": "kingonuoha01",
-    "version": "2.4.0",
+    "version": "2.5.0",
     "runtimeVersion": {
       "policy": "appVersion"
     },
@@ -28,11 +28,10 @@
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "package": "com.kingonuoha01.app",
-      "versionCode": 3,
+      "versionCode": 4,
       "allowBackup": false,
       "blockedPermissions": [
         "android.permission.SYSTEM_ALERT_WINDOW",
-        "android.permission.RECORD_AUDIO",
         "android.permission.READ_EXTERNAL_STORAGE",
         "android.permission.WRITE_EXTERNAL_STORAGE"
       ]
@@ -61,6 +60,13 @@
           "cameraPermission": "PeachSpend uses your camera to scan receipts. Scanned images are sent only to the AI provider you configure.",
           "microphonePermission": false,
           "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "PeachSpend uses your microphone only while you dictate a transaction, so it can turn your speech into a draft you review before saving.",
+          "speechRecognitionPermission": "PeachSpend uses speech recognition to transcribe what you say about a transaction. The transcript stays on this device unless you choose to send it to your own AI provider."
         }
       ],
       [

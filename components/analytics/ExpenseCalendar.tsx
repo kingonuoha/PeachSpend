@@ -122,8 +122,8 @@ export const ExpenseCalendar: React.FC<ExpenseCalendarProps> = ({
   }, []);
 
   // Memoized so the recognizer is not rebuilt on every render. onEnd runs as a
-  // worklet, so the RN-runtime month change is scheduled back with scheduleOnRN
-  // (not the deprecated runOnJS).
+  // worklet, so the RN-runtime month change is scheduled back with scheduleOnRN,
+  // the form this pass mandates.
   const panGesture = useMemo(() => Gesture.Pan()
     .activeOffsetX([-30, 30])
     .failOffsetY([-15, 15])

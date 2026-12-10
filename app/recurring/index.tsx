@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -10,7 +12,6 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, { useAnimatedKeyboard, useAnimatedStyle } from 'react-native-reanimated';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 import { differenceInCalendarDays } from 'date-fns';
@@ -265,17 +266,11 @@ export default function RecurringScreen() {
   const { showToast } = useToast();
   const { currency, getCurrencySymbol, convertAmount } = useSettings();
 
-  // Surface 8 keyboard avoidance. Replaces KeyboardAvoidingView with the same
-  // padding math, but measured and applied on the UI thread so the add/edit sheet
-  // tracks the keyboard without waiting on a JS bridge frame. Applies on both
-  // platforms: per the Reanimated docs, while useAnimatedKeyboard is mounted it
-  // disables Android's default window resize for the whole app, so Android gets no
-  // system resize and this padding is the only keyboard handling. With the keyboard
-  // closed the height is 0, so the resting layout is unchanged.
-  const keyboard = useAnimatedKeyboard();
-  const keyboardPaddingStyle = useAnimatedStyle(() => ({
-    paddingBottom: keyboard.height.get(),
-  }));
+  // Surface 8 keyboard avoidance. A plain KeyboardAvoidingView on iOS padding,
+  // with Android left to its own window resize. The previous build measured the
+  // keyboard with a Reanimated hook that, while mounted, disabled Android's native
+  // resize for the whole app; removing it restores the platform behaviour instead of
+  // emulating it, so the sheet can no longer sit under the keyboard on Android.
 
   const [templates, setTemplates] = useState<RecurringRecord[]>([]);
   const [categories, setCategories] = useState<CategoryRecord[]>([]);
@@ -778,7 +773,7 @@ export default function RecurringScreen() {
         animationType={reduceMotion ? 'none' : 'slide'}
         onRequestClose={closeForm}
       >
-        <Animated.View style={[styles.modalRoot, keyboardPaddingStyle]}>
+        <KeyboardAvoidingView style={styles.modalRoot} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <Pressable onPress={closeForm} accessibilityRole="button" accessibilityLabel="Dismiss template editor" style={[styles.backdrop, { backgroundColor: ts.bg.overlay }]} />
           <View
             accessibilityViewIsModal
@@ -1032,7 +1027,7 @@ export default function RecurringScreen() {
               </>
             ) : null}
           </View>
-        </Animated.View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <Modal

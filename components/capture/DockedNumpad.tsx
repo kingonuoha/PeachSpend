@@ -1,7 +1,9 @@
 import React from 'react';
-import { StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Check } from 'lucide-react-native';
+import * as Haptics from 'expo-haptics';
 
-import { Spacing } from '../../constants/tokens';
+import { Radii, Spacing, Typography } from '../../constants/tokens';
 import { useThemeStyles } from '../../hooks/useThemeStyles';
 import { VirtualNumpad } from './VirtualNumpad';
 
@@ -26,11 +28,38 @@ export function dockedKeyHeight(viewportHeight: number): number {
   return Math.max(MIN_KEY_HEIGHT, Math.min(MAX_KEY_HEIGHT, Math.round(viewportHeight * KEY_HEIGHT_RATIO)));
 }
 
-export function DockedNumpad({ onKeyPress }: { onKeyPress: (key: string) => void }) {
+export interface DockedNumpadProps {
+  onKeyPress: (key: string) => void;
+  /**
+   * Dismisses the pad and hands the bottom back to the form. Phase 21 M4 adds the
+   * explicit affordance so the pad can always be closed without hunting for the
+   * amount card again.
+   */
+  onDone?: () => void;
+}
+
+export function DockedNumpad({ onKeyPress, onDone }: DockedNumpadProps) {
   const ts = useThemeStyles();
   const { height } = useWindowDimensions();
   return (
     <View style={[styles.dock, { backgroundColor: ts.bg.surface, borderTopColor: ts.border.subtle }]}>
+      <View style={styles.header}>
+        <Text style={[Typography.micro, styles.headerLabel, { color: ts.text.onSurfaceVariant }]} numberOfLines={1}>
+          Keypad
+        </Text>
+        {onDone ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Done with the keypad"
+            onPress={() => { void Haptics.selectionAsync(); onDone(); }}
+            hitSlop={8}
+            style={styles.done}
+          >
+            <Check size={14} color={ts.text.primary} strokeWidth={2.4} />
+            <Text style={[Typography.labelMd, styles.doneLabel, { color: ts.text.primary }]}>Done</Text>
+          </Pressable>
+        ) : null}
+      </View>
       <VirtualNumpad onKeyPress={onKeyPress} keyHeight={dockedKeyHeight(height)} />
     </View>
   );
@@ -39,7 +68,25 @@ export function DockedNumpad({ onKeyPress }: { onKeyPress: (key: string) => void
 const styles = StyleSheet.create({
   dock: {
     paddingHorizontal: Spacing.s4,
-    paddingTop: Spacing.s3,
+    paddingTop: Spacing.s2,
     borderTopWidth: 1,
   },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.s2,
+    minHeight: 44,
+  },
+  headerLabel: { flexShrink: 1 },
+  done: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.s1,
+    minHeight: 44,
+    paddingHorizontal: Spacing.s2,
+    borderRadius: Radii.full,
+    justifyContent: 'flex-end',
+  },
+  doneLabel: { fontFamily: 'Manrope_700Bold' },
 });
