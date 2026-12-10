@@ -1,12 +1,24 @@
 import type { Expense, Income } from '../types/database';
 import type { HomeCategorySnapshot, HomeNormalization, HomePeriod } from './HomeContracts';
+import type { InsightTimeframe, InsightTimeframeQuery } from './InsightContracts';
 
 // S-23 Spending Recap contracts (FR-23.1-23.5). The contract carries numbers and
 // honest states only; the screen owns all copy, which keeps the hard
 // positive-framing rule (FR-23.2) out of the data layer and impossible to violate
 // by adding a "failure"/"overspent" label here. There is deliberately no
 // high-spend or guilt field on the snapshot.
+//
+// The recap used to offer only two cadences. It now accepts the same eight
+// durations as Insights, and the two old values remain valid callers so existing
+// routes that pass `weekly` or `monthly` keep working unchanged.
 export type SpendingRecapCadence = 'weekly' | 'monthly';
+
+export type SpendingRecapQuery = InsightTimeframeQuery;
+
+// The micro-chart label style follows the active duration rather than the old
+// cadence: day labels for a week, week-of-period labels for a month, month
+// labels for a quarter, and an adaptive style for all-time and custom ranges.
+export type SpendingRecapBucketStyle = 'day' | 'week' | 'month';
 
 export type SpendingRecapDirection = 'up' | 'down' | 'unchanged' | 'no_previous_data';
 
@@ -29,11 +41,13 @@ export type SpendingRecapAffirmation =
   | { kind: 'transactions_tracked'; value: number };
 
 // D7 supporting micro chart series. One point per real bucket of the recap
-// period: seven day buckets for a weekly recap, bounded week-of-month buckets
-// for a monthly recap. `isPeak` marks the single highest bucket so the screen can
-// highlight it. The array is empty when the period has no spending or fewer than
-// two populated buckets, so the chart hides instead of rendering zero-filled
-// bars that would imply activity that did not happen.
+// period: seven day buckets for a week or last week, bounded week-of-period
+// buckets for a month or last month, three calendar month buckets for a
+// quarter, and an adaptive day/week/month bucket for all-time and custom ranges.
+// `isPeak` marks the single highest bucket so the screen can highlight it. The
+// array is empty when the period has no spending or fewer than two populated
+// buckets, so the chart hides instead of rendering zero-filled bars that would
+// imply activity that did not happen.
 export interface SpendingRecapSeriesPoint {
   label: string;
   value: number;
@@ -41,7 +55,12 @@ export interface SpendingRecapSeriesPoint {
 }
 
 export interface SpendingRecapSnapshot {
+  // The legacy cadence, derived from the timeframe for older callers. A week or
+  // last-week recap reports `weekly`; every other duration reports `monthly`.
   cadence: SpendingRecapCadence;
+  // The duration the snapshot was computed for. This is the field new callers
+  // read; `cadence` exists only for routes and copy written before Phase 21.
+  timeframe: InsightTimeframe;
   period: HomePeriod;
   totalSpent: number;
   totalEarned: number;

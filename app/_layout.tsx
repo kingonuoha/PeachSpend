@@ -1,7 +1,7 @@
 import 'react-native-get-random-values';
 import { HrefInputParams, Stack, useRouter, useSegments } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { View, Text, TouchableOpacity, AppState } from 'react-native';
+import { View, Text, TouchableOpacity, AppState, Platform } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import * as React from 'react';
 import { 
@@ -36,15 +36,46 @@ import { recurringService, RECURRING_TASK_NAME } from '../services/RecurringServ
 import { cleanupService } from '../services/CleanupService';
 import { aiChatService } from '../services/AIChatService';
 import AutoCaptureConfirmHost from '../components/ui/AutoCaptureConfirmHost';
-import { canUseNativeRuntime } from '../utils/runtimeEnvironment';
+import DetectionAlertActionHost from '../components/ui/DetectionAlertActionHost';
+import { StaleReviewHost } from '../components/ui/StaleReviewHost';
+import { dataToken, subscribeDataFreshness } from '../hooks/useDataFreshness';
+import { syncHomeWidgetSnapshot } from '../services/HomeWidgetService';
+import { canUseNativeRuntime, isExpoGoRuntime } from '../utils/runtimeEnvironment';
 import { createShareIntentHandoff } from '../utils/shareIntentHandoff';
 
 SplashScreen.preventAutoHideAsync();
+
+// Phase 19 M3: define the background task at module top-level scope so headless
+// Android WorkManager wakes always find a registered executor and finish cleanly
+// without hitting JobScheduler timeouts.
+if (canUseNativeRuntime('expo-background-task')) {
+  TaskManager.defineTask(RECURRING_TASK_NAME, async () => {
+    try {
+      recurringService.resetCheck();
+      await recurringService.checkDueRecurring();
+      return BackgroundTask.BackgroundTaskResult.Success;
+    } catch {
+      return BackgroundTask.BackgroundTaskResult.Failed;
+    }
+  });
+}
 
 type ShareReceiveRoute = HrefInputParams & {
   pathname: '/(share)/receive';
   params: { handoffToken: string };
 };
+
+// iOS Expo Go has no Face ID support, so prompting there can trap the user
+// behind a retry that always fails. The skip below is development-shell only:
+// a dev client or a release build still runs the prompt.
+const biometricSkipNotices = new Set<string>();
+
+function logBiometricSkipOnce(reason: string): void {
+  if (typeof __DEV__ === 'undefined' || !__DEV__) return;
+  if (biometricSkipNotices.has(reason)) return;
+  biometricSkipNotices.add(reason);
+  logger.info(`BiometricGate: unlock prompt skipped (${reason})`);
+}
 
 function BiometricGate({ children }: { children: React.ReactNode }) {
   const { settings } = useSettings();
@@ -59,8 +90,23 @@ function BiometricGate({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (isExpoGoRuntime()) {
+        logBiometricSkipOnce('expo_go');
+        setBiometricPassed(true);
+        return;
+      }
+
       const compatible = await LocalAuthentication.hasHardwareAsync();
       if (!compatible) {
+        setBiometricPassed(true);
+        return;
+      }
+
+      // No supported authentication type means there is nothing to prompt with,
+      // so the device is treated as unavailable in every runtime, not just Go.
+      const supportedTypes = await LocalAuthentication.supportedAuthenticationTypesAsync();
+      if (supportedTypes.length === 0) {
+        logBiometricSkipOnce('no_supported_authentication_type');
         setBiometricPassed(true);
         return;
       }
@@ -127,7 +173,12 @@ function BiometricGate({ children }: { children: React.ReactNode }) {
 }
 
 function ShareIntentHandler() {
-  const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntent();
+  // Expo Go does not ship expo-share-intent. Disabling the hook there stops it
+  // from subscribing to a module that is absent, while a real build keeps the
+  // default web guard intact and listens as before.
+  const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntent({
+    disabled: isExpoGoRuntime() || Platform.OS === 'web',
+  });
   const router = useRouter();
   const segments = useSegments();
   const handled = React.useRef(false);
@@ -172,6 +223,35 @@ function NotificationPermissionGate() {
     if (isLoading || settings.notifications_enabled !== 'true') return;
     void notificationService.requestPermissions();
   }, [isLoading, settings.notifications_enabled]);
+
+  return null;
+}
+
+const HOME_WIDGET_DOMAINS = ['ledger', 'settings', 'notifications'] as const;
+
+function HomeWidgetSyncHost() {
+  React.useEffect(() => {
+    let lastToken = dataToken(HOME_WIDGET_DOMAINS);
+    void syncHomeWidgetSnapshot();
+
+    const unsubscribe = subscribeDataFreshness(() => {
+      const nextToken = dataToken(HOME_WIDGET_DOMAINS);
+      if (nextToken === lastToken) return;
+      lastToken = nextToken;
+      void syncHomeWidgetSnapshot();
+    });
+
+    const appState = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        void syncHomeWidgetSnapshot();
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      appState.remove();
+    };
+  }, []);
 
   return null;
 }
@@ -222,23 +302,18 @@ export default function RootLayout() {
     return () => sub.remove();
   }, []);
 
-  // Register background task for recurring checks
+  // Register periodic background task for recurring checks (executor is defined
+  // at module top-level scope above so headless Android wakes resolve cleanly).
   React.useEffect(() => {
     if (!canUseNativeRuntime('expo-background-task')) return;
-
-    TaskManager.defineTask(RECURRING_TASK_NAME, async () => {
-      try {
-        await recurringService.checkDueRecurring();
-        return BackgroundTask.BackgroundTaskResult.Success;
-      } catch {
-        return BackgroundTask.BackgroundTaskResult.Failed;
-      }
-    });
 
     const registerBg = async () => {
       try {
         const status = await BackgroundTask.getStatusAsync();
         if (status === BackgroundTask.BackgroundTaskStatus.Restricted) return;
+
+        const alreadyRegistered = await TaskManager.isTaskRegisteredAsync(RECURRING_TASK_NAME);
+        if (alreadyRegistered) return;
 
         await BackgroundTask.registerTaskAsync(RECURRING_TASK_NAME, {
           minimumInterval: 60, // 1 hour
@@ -247,7 +322,7 @@ export default function RootLayout() {
         logger.warn('Background task registration skipped (expected in Expo Go)', 'background_task_registration_failed');
       }
     };
-    registerBg();
+    void registerBg();
   }, []);
 
   return (
@@ -259,10 +334,13 @@ export default function RootLayout() {
           <ToastProvider>
             <AchievementProvider>
             <View style={{ flex: 1, backgroundColor: Colors.background }}>
+              <DetectionAlertActionHost />
+              <HomeWidgetSyncHost />
               <BiometricGate>
                   <StreakGate>
                     {canUseNativeRuntime('expo-share-intent') && <ShareIntentHandler />}
                    <AutoCaptureConfirmHost />
+                   <StaleReviewHost />
                    <Stack
                   screenOptions={{
                     headerShown: false,
@@ -276,6 +354,7 @@ export default function RootLayout() {
                   <Stack.Screen name="expense/manual" options={{ presentation: 'modal', animation: 'slide_from_bottom' }} />
                   <Stack.Screen name="expense-review" options={{ presentation: 'modal' }} />
                   <Stack.Screen name="expense/[id]" options={{ presentation: 'modal', animation: 'slide_from_bottom' }} />
+                  <Stack.Screen name="detection/[id]" options={{ presentation: 'modal', animation: 'slide_from_bottom' }} />
                   <Stack.Screen name="privacy-policy" options={{ animation: 'slide_from_right' }} />
                   <Stack.Screen name="support-center" options={{ animation: 'slide_from_right' }} />
                   <Stack.Screen name="notifications" options={{ animation: 'slide_from_right' }} />
@@ -290,7 +369,7 @@ export default function RootLayout() {
                 </StreakGate>
               </BiometricGate>
             {showSplash && <AnimatedSplashScreen onFinish={handleSplashFinish} />}
-            <StatusBar style={showSplash ? 'dark' : 'light'} />
+            <StatusBar style="light" />
           </View>
             </AchievementProvider>
         </ToastProvider>

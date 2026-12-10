@@ -1,6 +1,7 @@
 import type { Expense, Income } from '../types/database';
 import {
   assertValidCaptureCandidate,
+  assertValidIncomeCandidate,
   type CaptureCandidate,
   type CaptureEventInput,
   type CaptureOriginMetadata,
@@ -13,7 +14,6 @@ import {
   type BatchDuplicateMatch,
   type BatchSaveDecision,
   type BatchSaveResolution,
-  IncomeValidationError,
 } from './contracts';
 
 export function createOriginMetadata(candidate: CaptureCandidate | IncomeCandidate, reviewed: boolean): CaptureOriginMetadata {
@@ -34,12 +34,10 @@ function outcomeEvent(candidate: CaptureCandidate | IncomeCandidate, status: 'di
   };
 }
 
+// Kept as the service-level name every caller already uses. The rule itself lives
+// in contracts.ts so the repository write boundary cannot drift from it.
 export function validateIncomeCandidate(candidate: IncomeCandidate): void {
-  if (!candidate.sourceName.trim()) throw new IncomeValidationError('sourceName');
-  if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new IncomeValidationError('amount');
-  if (!candidate.currency.trim()) throw new IncomeValidationError('currency');
-  if (!candidate.category.trim()) throw new IncomeValidationError('category');
-  if (!Number.isFinite(candidate.date)) throw new IncomeValidationError('date');
+  assertValidIncomeCandidate(candidate);
 }
 
 export async function resolveExpenseSave(

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { databaseService } from '../services/DatabaseService';
-import { RecapDataService } from '../data/RecapDataService';
-import type { SpendingRecapCadence, SpendingRecapRead } from '../data/RecapContracts';
+import { normalizeRecapQuery, RecapDataService } from '../data/RecapDataService';
+import type { SpendingRecapCadence, SpendingRecapQuery, SpendingRecapRead } from '../data/RecapContracts';
 
 export interface RecapCategoryMeta {
   title: string;
@@ -12,21 +12,35 @@ export interface RecapCategoryMeta {
 // Data and AI service plus the public category boundary, never SQL.
 const recapDataService = new RecapDataService(databaseService);
 
-export function useSpendingRecap(cadence: SpendingRecapCadence) {
+// Phase 21 M2 (Issue 1). The recap hook now accepts the same eight duration query
+// as Insights instead of a two value cadence. The legacy `'weekly' | 'monthly'`
+// string is still accepted, because routes that were written before Phase 21 pass
+// it in the query string and must keep working.
+export type SpendingRecapHookQuery = SpendingRecapCadence | SpendingRecapQuery;
+
+// `loading` is derived from comparing this key rather than by setting a flag from
+// inside the mount effect, so the first render does not cascade a second one before
+// the first read even starts.
+function queryKey(timeframe: string, customStart?: number, customEnd?: number): string {
+  return `${timeframe}|${customStart ?? ''}|${customEnd ?? ''}`;
+}
+
+export function useSpendingRecap(query: SpendingRecapHookQuery) {
+  const { timeframe, customStart, customEnd } = normalizeRecapQuery(query);
+  const activeKey = queryKey(timeframe, customStart, customEnd);
+
   const [read, setRead] = useState<SpendingRecapRead | null>(null);
   const [categoryMeta, setCategoryMeta] = useState<Record<string, RecapCategoryMeta>>({});
-  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const requestId = useRef(0);
 
-  const load = useCallback(async (mode: 'initial' | 'refresh') => {
+  const load = useCallback(async () => {
     const id = ++requestId.current;
-    if (mode === 'refresh') setRefreshing(true);
-    else setLoading(true);
     // getRecap resolves its own offline/failure read instead of throwing, so no
     // catch is needed here; a resolved state is always rendered honestly.
     const [nextRead, categories] = await Promise.all([
-      recapDataService.getRecap(cadence),
+      recapDataService.getRecap({ timeframe, customStart, customEnd }),
       databaseService.getCategories(),
     ]);
     if (id !== requestId.current) return;
@@ -36,17 +50,20 @@ export function useSpendingRecap(cadence: SpendingRecapCadence) {
     }
     setRead(nextRead);
     setCategoryMeta(meta);
-    setLoading(false);
+    setLoadedKey(activeKey);
     setRefreshing(false);
-  }, [cadence]);
+  }, [timeframe, customStart, customEnd, activeKey]);
 
   useEffect(() => {
-    void load('initial');
+    void load();
   }, [load]);
 
+  // A retry re-reads without hiding the recap already on screen, so it only moves
+  // the refresh flag; `loading` stays settled because the query did not change.
   const retry = useCallback(() => {
-    void load('refresh');
+    setRefreshing(true);
+    void load();
   }, [load]);
 
-  return { read, categoryMeta, loading, refreshing, retry };
+  return { read, categoryMeta, loading: loadedKey !== activeKey, refreshing, retry };
 }

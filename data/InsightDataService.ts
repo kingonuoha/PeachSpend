@@ -1,86 +1,45 @@
 import { normalizeAiError } from '../ai/contracts';
+import type { Expense } from '../types/database';
 import { formatCurrency, resolveDisplayCurrency } from '../utils/currency';
+import { resolvePreviousTimeframePeriod, resolveTimeframePeriod } from './calendarPeriods';
 import { normalizeCurrencyTotal } from './currencyNormalization';
 import { buildCategories, buildComparativeInsight } from './HomeDataService';
 import type { HomeComparativeInsight, HomePeriod } from './HomeContracts';
 import type {
   InsightComparativeNarrative, InsightDataSource, InsightDigest, InsightDigestContext,
-  InsightsSnapshot, InsightTimeframeQuery,
+  InsightsSnapshot, InsightTimeframe, InsightTimeframeQuery,
 } from './InsightContracts';
-
-const DAY_MS = 86_400_000;
-
-function startOfDay(value: number): number {
-  const date = new Date(value);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-}
-
-function startOfWeek(value: number): number {
-  const date = new Date(startOfDay(value));
-  const offset = (date.getDay() + 6) % 7;
-  date.setDate(date.getDate() - offset);
-  return date.getTime();
-}
-
-function calendarMonth(value: number): HomePeriod {
-  const date = new Date(value);
-  return {
-    start: new Date(date.getFullYear(), date.getMonth(), 1).getTime(),
-    end: new Date(date.getFullYear(), date.getMonth() + 1, 0, 23, 59, 59, 999).getTime(),
-  };
-}
-
-function previousCalendarMonth(period: HomePeriod): HomePeriod {
-  const date = new Date(period.start);
-  return {
-    start: new Date(date.getFullYear(), date.getMonth() - 1, 1).getTime(),
-    end: period.start - 1,
-  };
-}
-
-// Resolves the selected timeframe into a concrete period. `earliestExpenseDate`
-// is only needed for the "all" timeframe, which spans from the first record to
-// now; without it, all-time falls back to the current month so the snapshot is
-// still well defined.
-export function resolveInsightPeriod(query: InsightTimeframeQuery, now: number, earliestExpenseDate?: number): HomePeriod {
-  switch (query.timeframe) {
-    case 'week': {
-      const start = startOfWeek(now);
-      return { start, end: start + 7 * DAY_MS - 1 };
-    }
-    case 'all': {
-      const start = earliestExpenseDate ? startOfDay(earliestExpenseDate) : calendarMonth(now).start;
-      return { start, end: now };
-    }
-    case 'custom': {
-      const { customStart, customEnd } = query;
-      if (Number.isFinite(customStart) && Number.isFinite(customEnd) && (customStart as number) <= (customEnd as number)) {
-        return { start: customStart as number, end: customEnd as number };
-      }
-      return calendarMonth(now);
-    }
-    case 'month':
-    default:
-      return calendarMonth(now);
-  }
-}
-
-// Week and month compare against the calendar-previous period, matching what the
-// user sees as "last week" or "last month". Custom and all compare against the
-// immediately preceding window of the same length, which is the only honest
-// comparison available for an arbitrary range.
-export function resolvePreviousInsightPeriod(query: InsightTimeframeQuery, period: HomePeriod): HomePeriod {
-  if (query.timeframe === 'week') {
-    const length = period.end - period.start + 1;
-    return { start: period.start - length, end: period.start - 1 };
-  }
-  if (query.timeframe === 'month') return previousCalendarMonth(period);
-  const length = period.end - period.start + 1;
-  return { start: period.start - length, end: period.start - 1 };
-}
 
 function pluralize(count: number, singular: string): string {
   return count === 1 ? singular : `${singular}s`;
+}
+
+// The period resolution itself lives in calendarPeriods.ts so Insights, the
+// Spending Recap and the Chat local answers share one boundary rule. These two
+// wrappers keep the Insight query shape out of that module.
+export function resolveInsightPeriod(query: InsightTimeframeQuery, now: number, earliestExpenseDate?: number): HomePeriod {
+  return resolveTimeframePeriod(query.timeframe, query.customStart, query.customEnd, now, earliestExpenseDate);
+}
+
+export function resolvePreviousInsightPeriod(query: InsightTimeframeQuery, period: HomePeriod): HomePeriod {
+  return resolvePreviousTimeframePeriod(query.timeframe, period);
+}
+
+// The label an AI prompt may use. A raw timeframe key such as `last_week` or
+// `this_quarter` is a storage detail, so it never reaches provider text.
+const TIMEFRAME_PROMPT_LABELS: Record<InsightTimeframe, string> = {
+  week: 'this week',
+  last_week: 'last week',
+  month: 'this month',
+  last_month: 'last month',
+  this_quarter: 'this quarter',
+  last_quarter: 'last quarter',
+  all: 'all time',
+  custom: 'the custom range',
+};
+
+export function formatTimeframePromptLabel(timeframe: InsightTimeframe): string {
+  return TIMEFRAME_PROMPT_LABELS[timeframe] ?? TIMEFRAME_PROMPT_LABELS.month;
 }
 
 // Wraps the shared comparison helper and guarantees a real statement whenever
@@ -105,11 +64,11 @@ function emptyInsight(): InsightComparativeNarrative {
 export class InsightDataService {
   constructor(private readonly source: InsightDataSource) {}
 
-  async getSnapshot(query: InsightTimeframeQuery, now = Date.now()): Promise<InsightsSnapshot> {
+  async getSnapshot(query: InsightTimeframeQuery, now = Date.now(), cachedExpenses?: Expense[]): Promise<InsightsSnapshot> {
     let userCurrency: string | null = null;
     try {
       const [expenses, currency, rates] = await Promise.all([
-        this.source.getExpenses(),
+        cachedExpenses ? Promise.resolve(cachedExpenses) : this.source.getExpenses(),
         this.source.getSetting('currency'),
         this.source.getSetting('conversion_rates'),
       ]);
@@ -190,7 +149,7 @@ export async function generateInsightDigest(
   }
   try {
     const prompt = [
-      `Write one short, non-judgmental sentence about this ${snapshot.timeframe} spending period.`,
+      `Write one short, non-judgmental sentence about spending for ${formatTimeframePromptLabel(snapshot.timeframe)}.`,
       `Total spent: ${snapshot.totalSpent} ${snapshot.currency}.`,
       `Total earned: ${snapshot.totalIncome} ${snapshot.currency}.`,
       'Do not invent any number, category, or date that is not listed. Return only the sentence.',

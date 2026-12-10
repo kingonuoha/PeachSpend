@@ -1,59 +1,70 @@
-// Canonical tab-bar geometry from spec_8 code.html. The bar is a 350 wide
-// viewBox (code.html line 66), each outer icon center sits 28 from the bar edge
-// (px-4 16 plus the 12 half icon, line 85), and the two icons in a pair are 52
-// apart (24 icon plus gap-7 28, lines 87 and 99). The app bar is the full window
-// width, so the design distances scale by width / 350 and clamp so extreme
-// widths stay legible, then convert from icon centers to the touch frame:
-// subtract half the target for the edge gutter and the full target for the pair
-// gap. At scale 1 with the 48pt target this reduces to gutter 4, gap 4, and icon
-// centers still 28 and 80, so the visible spacing is unchanged.
+// Phase 21 M3 (Issue 2). Balanced five slot tab bar geometry.
 //
-// Kept pure and free of React Native imports so the design targets are unit
-// tested directly, without a renderer.
-export const DESIGN_BAR_WIDTH = 350;
-export const DESIGN_OUTER_CENTER = 28;
-export const DESIGN_PAIR_CENTER = 52;
-
-// Minimum touch target. The design icon centers are held fixed; only the
-// invisible hit frame grows, and it is kept at the Android 48dp minimum so the
-// primary navigation row clears the smallest target both platforms allow. The
-// 24pt icon is centered inside it, which is what the gutter and gap conversions
-// below account for.
+// The pre Phase 21 bar pinned each pair of icons to the window edge from the
+// design's 350pt viewBox (`DESIGN_OUTER_CENTER = 28`, `DESIGN_PAIR_CENTER = 52`),
+// which on a real phone jammed both pairs into the outer corners and left a wide
+// dead band either side of the centre FAB.
+//
+// The bar is now five slots in one row: two equal tab slots, a centred cradle slot
+// for the FAB, then two more equal tab slots. The tab slots share the remaining
+// width evenly, capped so a tablet does not drift them to the edges, and the whole
+// row centres. Nothing is derived from a single device width, so the layout can
+// never overflow: below the cap `rowWidth` equals the window width exactly, and
+// above it the row centres with an even gutter.
+//
+// Kept pure and free of React Native imports so the targets are unit tested
+// directly, without a renderer.
 export const TAB_TARGET = 48;
 
-// The scale is clamped so the outer gutter never collapses on a narrow screen
-// and the pair never drifts to the far corners on a tablet.
-export const LAYOUT_SCALE_MIN = 0.85;
-export const LAYOUT_SCALE_MAX = 1.35;
+// Widest a single tab slot may grow. Beyond this the row stops stretching and
+// centres, so a tablet gets grouped tabs instead of four icons spread across it.
+export const TAB_SLOT_MAX_WIDTH = 104;
+
+// The centred cradle slot. Holds the 56pt FAB plus even clearance either side, and
+// exists so no tab can ever sit under the notch.
+export const FAB_SIZE = 56;
+export const FAB_SLOT_WIDTH = FAB_SIZE + 16;
+
+// Container height the bar draws into, excluding the device safe-area inset it is
+// anchored above. PeachTabBar renders to exactly this value and screens inside the
+// tabs group ask for their bottom clearance through bottomClearance.ts, so the bar
+// and the space reserved for it can never drift.
+export const TAB_BAR_HEIGHT = 96;
+
+// Height the bar occupies measured from the screen's bottom edge: its own height
+// plus the safe-area inset it sits above. This is what a bottom-docked control
+// inside the tabs group has to clear.
+export function tabBarOccupiedHeight(bottomInset: number): number {
+  return TAB_BAR_HEIGHT + bottomInset;
+}
 
 export interface TabRowLayout {
-  // width / DESIGN_BAR_WIDTH, clamped.
-  scale: number;
-  // Horizontal padding for the icon row, so the first icon center lands at
-  // DESIGN_OUTER_CENTER * scale from the bar edge.
+  // Width of each of the four tab slots.
+  slotWidth: number;
+  // Width of the centred cradle slot between the two pairs.
+  fabSlotWidth: number;
+  // Even space outside the row once it stops stretching. Zero on any phone.
   gutter: number;
-  // Gap between the two icon frames in a pair, so their centers land
-  // DESIGN_PAIR_CENTER * scale apart.
-  gap: number;
+  // slot * 4 + fab slot. Never wider than the measured bar.
+  rowWidth: number;
 }
 
 export function computeTabRowLayout(width: number): TabRowLayout {
-  const scale = width > 0
-    ? Math.min(LAYOUT_SCALE_MAX, Math.max(LAYOUT_SCALE_MIN, width / DESIGN_BAR_WIDTH))
-    : 1;
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : 0;
+  const wingBudget = Math.max(0, (safeWidth - FAB_SLOT_WIDTH) / 2);
+  const rawSlot = wingBudget / 2;
+  const slotWidth = Math.max(TAB_TARGET, Math.min(TAB_SLOT_MAX_WIDTH, rawSlot));
+  const rowWidth = slotWidth * 4 + FAB_SLOT_WIDTH;
   return {
-    scale,
-    gutter: Math.max(0, DESIGN_OUTER_CENTER * scale - TAB_TARGET / 2),
-    gap: Math.max(0, DESIGN_PAIR_CENTER * scale - TAB_TARGET),
+    slotWidth,
+    fabSlotWidth: FAB_SLOT_WIDTH,
+    gutter: Math.max(0, (safeWidth - rowWidth) / 2),
+    rowWidth,
   };
 }
 
-// Distance from the bar edge to the first icon center for a given layout.
-export function firstIconCenter(layout: TabRowLayout): number {
-  return layout.gutter + TAB_TARGET / 2;
-}
-
-// Distance between the two icon centers in a pair for a given layout.
-export function pairIconCenterGap(layout: TabRowLayout): number {
-  return TAB_TARGET + layout.gap;
+// How much of the measured bar the four tab slots and the cradle actually claim.
+// The remaining width is split evenly as the row gutter.
+export function tabRowUsedWidth(layout: TabRowLayout): number {
+  return layout.slotWidth * 4 + layout.fabSlotWidth;
 }

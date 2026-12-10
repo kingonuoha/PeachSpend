@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <color name="autocapture_alert_primary">#F3F1F9</color>
+  <color name="autocapture_alert_secondary">#B8B3C8</color>
+  <color name="autocapture_alert_amount">#F3F1F9</color>
+</resources>

@@ -5,9 +5,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { scheduleOnRN } from 'react-native-worklets';
 import * as Haptics from 'expo-haptics';
-import { ArrowDownLeft, BarChart2, Edit3, Home, MessageCircle, Scan, User } from 'lucide-react-native';
+import { ArrowDownLeft, BarChart2, Edit3, Home, MessageCircle, Mic, Scan, User } from 'lucide-react-native';
 import { PeachTabBar, type PeachTabAction, type PeachTabItem } from '../../components/navigation/PeachTabBar';
 import { TAB_ROUTES, resolveActiveTabIndex } from '../../components/navigation/tabRoutes';
+import { VoiceCaptureSheet } from '../../components/capture/VoiceCaptureSheet';
 import { useThemeStyles } from '../../hooks/useThemeStyles';
 
 type TabIcon = PeachTabItem['icon'];
@@ -28,6 +29,9 @@ export default function TabLayout() {
   const insets = useSafeAreaInsets();
   const theme = useThemeStyles();
   const [fabOpen, setFabOpen] = useState(false);
+  // Phase 21 M7 (Issue 11). The speed-dial gains a Voice action; the sheet and its
+  // review routing live in one component so the layout stays navigation only.
+  const [voiceOpen, setVoiceOpen] = useState(false);
   // Expo Router strips the `(tabs)` group from usePathname(), so the active tab
   // is resolved from the normalized path (see tabRoutes.ts) rather than the href.
   const currentIndex = resolveActiveTabIndex(pathname);
@@ -42,9 +46,8 @@ export default function TabLayout() {
   }, [router]);
   // Horizontal axis declared (activeOffsetX) so the pan never steals vertical
   // scroll; failOffsetY cancels it when the finger moves vertically first.
-  // Commit at 60px, clamped at the ends. onEnd runs as a worklet, so the
-  // RN-runtime work is scheduled back with scheduleOnRN (not the deprecated
-  // runOnJS).
+  // Commit at 60px, clamped at the ends. onEnd runs as a worklet, so the RN-runtime
+  // work is scheduled back with scheduleOnRN, the form this pass mandates.
   const tabPan = useMemo(() => Gesture.Pan()
     .activeOffsetX([-30, 30])
     .failOffsetY([-15, 15])
@@ -70,6 +73,7 @@ export default function TabLayout() {
 
   const actions: PeachTabAction[] = [
     { key: 'scan', label: 'Scan', icon: <Scan color={theme.text.onSurface} size={20} />, color: theme.raw.primary, onPress: () => openCapture('/scan') },
+    { key: 'voice', label: 'Voice', icon: <Mic color={theme.text.onSurface} size={20} />, color: theme.raw.primaryContainer, onPress: () => { setFabOpen(false); setVoiceOpen(true); } },
     { key: 'income', label: 'Income', icon: <ArrowDownLeft color={theme.text.onSurface} size={20} />, color: theme.raw.success, onPress: () => openCapture('/income/manual') },
     { key: 'expense', label: 'Expense', icon: <Edit3 color={theme.text.onSurface} size={20} />, color: theme.raw.primary, onPress: () => openCapture('/expense/manual') },
   ];
@@ -90,6 +94,7 @@ export default function TabLayout() {
           />
         </View>
       )}
+      <VoiceCaptureSheet visible={voiceOpen} onClose={() => setVoiceOpen(false)} />
     </View>
   </GestureDetector>;
 }

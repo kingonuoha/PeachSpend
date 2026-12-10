@@ -58,6 +58,17 @@ export class CaptureValidationError extends Error {
   }
 }
 
+// A transaction date that has no honest reading. Separate from the required-field
+// errors because a date is not a missing field: it is a value that cannot be
+// stored, and the S-08 edit boundary reports it as such.
+export class TransactionDateError extends RangeError {
+  readonly code = 'transaction_date_invalid';
+  constructor() {
+    super('Transaction date must be a finite timestamp');
+    this.name = 'TransactionDateError';
+  }
+}
+
 export type IncomeRequiredField = 'sourceName' | 'amount' | 'currency' | 'category' | 'date';
 
 export class IncomeValidationError extends Error {
@@ -68,11 +79,51 @@ export class IncomeValidationError extends Error {
   }
 }
 
+// Sources where the merchant is extracted from something the user did not type,
+// so an absent merchant is a true absence rather than an omission. A product
+// photograph normally carries no store name at all, and refusing that capture
+// would block a save the user can see is correct (BUG-09-17a).
+//
+// A manual entry belongs here since Phase 21 (Issue 6): Merchant and Note are
+// both optional on the manual forms, so a blank merchant is a deliberate choice
+// the user can see on screen, not a field the app failed to fill. Amount,
+// currency, category and date stay required everywhere.
+//
+// A chat action and an imported row keep the merchant required, and both already
+// enforce it at their own boundary before a candidate is built, so this restates
+// that rule rather than relaxing it.
+const MERCHANT_OPTIONAL_SOURCES: readonly CaptureSource[] = ['ocr', 'share', 'auto_capture', 'manual'];
+
+// Read by the row-level write boundary too, so a manual expense saved as a plain
+// `Expense` (recurring catch-up, edit, import) follows the same merchant rule as
+// a captured candidate.
+export function isMerchantOptionalSource(source: string | null | undefined): boolean {
+  return MERCHANT_OPTIONAL_SOURCES.includes(source as CaptureSource);
+}
+
 export function assertValidCaptureCandidate(candidate: CaptureCandidate): void {
-  if (!candidate.merchant.trim()) throw new CaptureValidationError('merchant');
+  if (!isMerchantOptionalSource(candidate.source) && !candidate.merchant.trim()) throw new CaptureValidationError('merchant');
   if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new CaptureValidationError('amount');
   if (!candidate.currency.trim()) throw new CaptureValidationError('currency');
   if (!candidate.category.trim()) throw new CaptureValidationError('category');
+}
+
+// Income sources where an empty source name is a deliberate omission. Only the
+// manual form offers it: an imported row, a chat action and a bank detection all
+// carry a name from the source, so a blank one there is a parse failure and stays
+// refused. Both the service boundary and the repository write call this one rule.
+const INCOME_SOURCE_OPTIONAL_SOURCES: readonly CaptureSource[] = ['manual'];
+
+export function isIncomeSourceOptional(source: string | null | undefined): boolean {
+  return INCOME_SOURCE_OPTIONAL_SOURCES.includes(source as CaptureSource);
+}
+
+export function assertValidIncomeCandidate(candidate: IncomeCandidate): void {
+  if (!isIncomeSourceOptional(candidate.source) && !candidate.sourceName.trim()) throw new IncomeValidationError('sourceName');
+  if (!Number.isFinite(candidate.amount) || candidate.amount <= 0) throw new IncomeValidationError('amount');
+  if (!candidate.currency.trim()) throw new IncomeValidationError('currency');
+  if (!candidate.category.trim()) throw new IncomeValidationError('category');
+  if (!Number.isFinite(candidate.date)) throw new IncomeValidationError('date');
 }
 
 export type DuplicateMatch =
@@ -204,6 +255,10 @@ export interface AutoCaptureSourceDescriptor {
 export interface NativeAutoCaptureNotification {
   id: string;
   packageName: string;
+  // Forwarded from the Android notification extras (title plus android.text or
+  // bigText). Optional because older native builds send text only; the TS
+  // parser treats a missing title as an empty prefix and combines both fields,
+  // so Mobile must forward the title once available but text alone still parses.
   title?: string;
   text: string;
   receivedAt: number;
@@ -217,6 +272,96 @@ export interface NativeAutoCaptureSourceAdapter {
   subscribe(listener: (notification: NativeAutoCaptureNotification) => void): () => void;
   setLifecycle?(enabled: boolean, permission: AutoCapturePermission): void;
   openSystemSettings(): Promise<void>;
+  // Phase 14 M1 setup guide state for S-22 (M3). Battery exemption is directly
+  // detectable via PowerManager; the guard flags report the foreground service.
+  // Autostart state has no detection API on Android, so it ships as static
+  // brand instructions (AUTOSTART_GUIDE in AutoCaptureSource), never as a sensed
+  // value. All three are optional so older native builds without the new async
+  // functions keep compiling and fall back honestly.
+  getBatteryExemption?(): Promise<BatteryExemptionState>;
+  getGuardState?(): Promise<GuardServiceState>;
+  openBatterySettings?(): Promise<void>;
+  // Phase 14 M2 rich detection alert. Posts the expanded custom notification
+  // for one queued draft and cancels it after the draft resolves. The Confirm
+  // and Remind later actions land in the native receiver, which records the
+  // intent durably; subscribeAlertActions delivers the live copy when the
+  // runtime is up and consumePendingAlertAction drains the durable queue one
+  // record at a time (null when empty). All three are optional so older
+  // native builds and non Android platforms degrade to inbox only.
+  showDetectionAlert?(input: DetectionAlertContent): Promise<DetectionAlertPostResult>;
+  cancelDetectionAlert?(draftId: string): Promise<void>;
+  subscribeAlertActions?(listener: (action: PendingAlertAction) => void): () => void;
+  consumePendingAlertAction?(): Promise<PendingAlertAction | null>;
+  // Phase 17 background reliability additions. Optional so iOS, web, Expo Go,
+  // and older native builds degrade to null / false without crashing.
+  consumePendingNativeDetections?(): Promise<PendingNativeDetection | null>;
+  openAutostartSettings?(): Promise<boolean>;
+}
+
+// One parsed detection persisted natively while the JS runtime was unloaded.
+// Carries parsed fields only (never raw notification text).
+export interface PendingNativeDetection {
+  draftId: string;
+  sourceId: string;
+  packageName: string;
+  appName: string;
+  receivedAt: number;
+  amount: number;
+  currency: string;
+  kind: 'expense' | 'income';
+  merchant: string;
+  sourceName?: string | null;
+  confidence?: number | null;
+  directionAmbiguous: boolean;
+  note: string;
+}
+
+// Preformatted alert strings, derived from parsed detection fields only. The
+// native builder applies length caps; nothing raw and no key travels here.
+export interface DetectionAlertContent {
+  draftId: string;
+  merchant: string;
+  amountText: string;
+  sourceLabel: string;
+  timeText: string;
+}
+
+export interface DetectionAlertPostResult {
+  posted: boolean;
+}
+
+// One receiver action intent: the draft it targets, the action the user tapped,
+// and the epoch millisecond the receiver recorded it.
+export interface PendingAlertAction {
+  draftId: string;
+  action: 'confirm' | 'snooze';
+  receivedAt: number;
+}
+
+// Directly detectable battery exemption state. Exempt true means the OS skips
+// most power saving for this app; exempt false means Doze can pause the
+// listener, so the setup guide points at the exemption settings screen.
+export interface BatteryExemptionState {
+  exempt: boolean;
+}
+
+// Foreground guard service state. Running tracks the guard process only and
+// connected tracks NotificationListenerService binding state. Never claims
+// autostart status, which has no detection API.
+export interface GuardServiceState {
+  running: boolean;
+  connected?: boolean;
+  captureEnabled: boolean;
+  listenerGranted: boolean;
+}
+
+// One brand row of the autostart setup instructions. Steps are static guidance
+// written from public OS settings paths, never a sensed on or off state,
+// because Android exposes no API that reports autostart manager status.
+export interface AutostartGuideEntry {
+  brand: string;
+  systemPath: string;
+  steps: string[];
 }
 
 export interface AutoCaptureHostState {

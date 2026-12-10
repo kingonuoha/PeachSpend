@@ -1,8 +1,15 @@
-export type ExpenseNotificationEntry = { merchant: string; amount: string };
+export type ConfirmationNotificationKind = 'expense' | 'income';
 
-// Pure visibility interpretation and body construction for expense
-// notifications. Kept free of native imports so it is unit testable and so the
-// prices_visible rule has exactly one definition, read once by the service.
+export type ExpenseNotificationEntry = {
+  merchant: string;
+  amount: string;
+  kind?: ConfirmationNotificationKind;
+};
+
+// Pure visibility interpretation, title resolution, and body construction for
+// expense and income confirmation notifications. Kept free of native imports so
+// it is unit testable and so the prices_visible rule has exactly one
+// definition, read once by the service.
 
 export function isAmountVisible(settingValue: string | null): boolean {
   return settingValue !== 'false';
@@ -17,6 +24,19 @@ export async function resolveAmountVisibility(
     // Fail closed: if the setting cannot be read, never include an amount.
     return false;
   }
+}
+
+export function buildConfirmationNotificationTitle(batch: ExpenseNotificationEntry[]): string {
+  if (batch.length === 0) return 'Expense Recorded';
+  const allIncome = batch.every(item => item.kind === 'income');
+  if (allIncome) {
+    return batch.length === 1 ? 'Income Recorded' : `${batch.length} Incomes Recorded`;
+  }
+  const allExpense = batch.every(item => (item.kind ?? 'expense') === 'expense');
+  if (allExpense) {
+    return batch.length === 1 ? 'Expense Recorded' : `${batch.length} Expenses Recorded`;
+  }
+  return `${batch.length} Transactions Recorded`;
 }
 
 export function buildExpenseNotificationBody(

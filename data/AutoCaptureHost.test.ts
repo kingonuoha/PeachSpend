@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RootAutoCaptureHost, createAutoCaptureEvent } from './AutoCaptureHost';
+import { QUEUE_DEDUP_WINDOW_MS, RootAutoCaptureHost, createAutoCaptureEvent } from './AutoCaptureHost';
 import { resolveExpenseSave } from './CaptureService';
 import type { CaptureCandidate, CaptureRepository } from './contracts';
 
@@ -99,6 +99,66 @@ describe('RootAutoCaptureHost', () => {
     expect(repo.save).toHaveBeenCalledTimes(1);
   });
 
+  it('ships the queue dedup window as one named 15 minute constant', () => {
+    expect(QUEUE_DEDUP_WINDOW_MS).toBe(15 * 60 * 1000);
+  });
+
+  it('collapses push plus SMS twins inside the window with a duplicate_skipped record', async () => {
+    const listeners: ((event: ReturnType<typeof createAutoCaptureEvent>) => void)[] = [];
+    const repo = repository();
+    const source = { subscribe: (listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => { listeners.push(listener); return () => undefined; } };
+    const host = new RootAutoCaptureHost(repo);
+    host.start(source);
+    host.setPermission('granted');
+    host.setEnabled(true);
+    const firstAt = 1_000_000;
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Shoprite', amount: 12500 }, firstAt));
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: '  SHOPRITE ', amount: 12500 }, firstAt + 5 * 60 * 1000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repo.recordEvent).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'auto_capture', status: 'duplicate_skipped', merchant: '  SHOPRITE ', amount: 12500,
+    }));
+    expect(host.claimOverlay()?.candidate).toMatchObject({ merchant: 'Shoprite', amount: 12500 });
+    expect(host.getState()).toMatchObject({ pendingCount: 1 });
+  });
+
+  it('keeps twins outside the window as separate drafts', async () => {
+    const listeners: ((event: ReturnType<typeof createAutoCaptureEvent>) => void)[] = [];
+    const repo = repository();
+    const source = { subscribe: (listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => { listeners.push(listener); return () => undefined; } };
+    const host = new RootAutoCaptureHost(repo);
+    host.start(source);
+    host.setPermission('granted');
+    host.setEnabled(true);
+    const firstAt = 2_000_000;
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Shoprite', amount: 12500 }, firstAt));
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Shoprite', amount: 12500 }, firstAt + 16 * 60 * 1000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repo.recordEvent).not.toHaveBeenCalled();
+    expect(host.getState()).toMatchObject({ pendingCount: 2 });
+    expect(host.claimOverlay()?.receivedAt).toBe(firstAt);
+    host.releaseOverlay();
+    expect(host.claimOverlay()?.receivedAt).toBe(firstAt + 16 * 60 * 1000);
+  });
+
+  it('keeps the same merchant with a different amount as a separate draft', async () => {
+    const listeners: ((event: ReturnType<typeof createAutoCaptureEvent>) => void)[] = [];
+    const repo = repository();
+    const source = { subscribe: (listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => { listeners.push(listener); return () => undefined; } };
+    const host = new RootAutoCaptureHost(repo);
+    host.start(source);
+    host.setPermission('granted');
+    host.setEnabled(true);
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Shoprite', amount: 12500 }, 3_000_000));
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Shoprite', amount: 13000 }, 3_000_000 + 60 * 1000));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(repo.recordEvent).not.toHaveBeenCalled();
+    expect(host.getState()).toMatchObject({ pendingCount: 2 });
+  });
+
   it('gates source publication on enabled and live permission without stale events', async () => {
     let publish: ((event: ReturnType<typeof createAutoCaptureEvent>) => void) | undefined;
     let allowed = false;
@@ -118,5 +178,69 @@ describe('RootAutoCaptureHost', () => {
     expect(allowed).toBe(false);
     host.syncLifecycle(true, 'granted', source);
     expect(allowed).toBe(true);
+  });
+
+  it('does not churn setLifecycle(false) before setLifecycle(true) on start or same-source resume', async () => {
+    const lifecycleCalls: { enabled: boolean; permission: string }[] = [];
+    const subscribe = vi.fn((listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => {
+      void listener;
+      return vi.fn();
+    });
+    const source = {
+      setLifecycle: (enabled: boolean, permission: 'unsupported' | 'denied' | 'granted') => {
+        lifecycleCalls.push({ enabled, permission });
+      },
+      subscribe,
+    };
+    const host = new RootAutoCaptureHost(repository());
+    host.syncLifecycle(true, 'granted', source, false);
+    host.syncLifecycle(true, 'granted', source, false);
+    host.syncLifecycle(true, 'granted', source, false);
+
+    expect(lifecycleCalls).toEqual([{ enabled: true, permission: 'granted' }]);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    expect(host.getState()).toMatchObject({ enabled: true, permission: 'granted', listenerAvailable: true });
+  });
+
+  it('avoids setLifecycle(false) churn when app resume swaps to a fresh wrapper over the same active adapter', async () => {
+    const adapterLifecycleCalls: { enabled: boolean; permission: string }[] = [];
+    const listeners: ((event: ReturnType<typeof createAutoCaptureEvent>) => void)[] = [];
+    const unsubscribes: ReturnType<typeof vi.fn>[] = [];
+    const makeWrapper = () => ({
+      setLifecycle: (enabled: boolean, permission: 'unsupported' | 'denied' | 'granted') => {
+        adapterLifecycleCalls.push({ enabled, permission });
+      },
+      subscribe: (listener: (event: ReturnType<typeof createAutoCaptureEvent>) => void) => {
+        listeners.push(listener);
+        const unsubscribe = vi.fn();
+        unsubscribes.push(unsubscribe);
+        return unsubscribe;
+      },
+    });
+
+    const host = new RootAutoCaptureHost(repository());
+    host.syncLifecycle(true, 'granted', makeWrapper(), false);
+    host.syncLifecycle(true, 'granted', makeWrapper(), false);
+
+    expect(adapterLifecycleCalls.every(call => call.enabled === true)).toBe(true);
+    expect(adapterLifecycleCalls).toEqual([
+      { enabled: true, permission: 'granted' },
+      { enabled: true, permission: 'granted' },
+    ]);
+    expect(unsubscribes[0]).toHaveBeenCalledTimes(1);
+    expect(listeners).toHaveLength(2);
+
+    // Events emitted from the stale detached wrapper are ignored; events on
+    // the active wrapper are delivered once.
+    listeners[0](createAutoCaptureEvent({ ...candidate, merchant: 'Stale' }, 10));
+    listeners[1](createAutoCaptureEvent({ ...candidate, merchant: 'Fresh' }, 20));
+    await Promise.resolve();
+    expect(host.claimOverlay()?.candidate.merchant).toBe('Fresh');
+    expect(host.getState().pendingCount).toBe(1);
+
+    // Explicit deactivation still stops the native lifecycle cleanly.
+    host.syncLifecycle(false, 'granted', makeWrapper(), false);
+    expect(adapterLifecycleCalls.at(-1)).toEqual({ enabled: false, permission: 'granted' });
+    expect(host.claimOverlay()).toBeNull();
   });
 });

@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Keyboard,
   KeyboardAvoidingView,
+  Modal,
   Platform,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -15,88 +18,55 @@ import Animated, {
   withSequence,
   withTiming,
 } from 'react-native-reanimated';
-import { LinearGradient } from 'expo-linear-gradient';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Briefcase, Calendar, ChevronLeft, ChevronRight, Repeat, X } from 'lucide-react-native';
+import { Briefcase, Calendar, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Mic } from 'lucide-react-native';
 import { format, isToday } from 'date-fns';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Haptics from 'expo-haptics';
+
 import { useThemeStyles } from '../../hooks/useThemeStyles';
 import { useReduceMotion } from '../../hooks/useReduceMotion';
-import { CategoryTints, Colors, Radii, Spacing, Typography } from '../../constants/tokens';
+import { CategoryTints, Radii, Spacing, Typography } from '../../constants/tokens';
+import { Motion } from '../../constants/motion';
 import { useSettings } from '../../components/ui/SettingsProvider';
 import { useToast } from '../../components/ui/ToastProvider';
 import { PeachButton } from '../../components/ui/PeachButton';
 import { ScalePressable } from '../../components/ui/ScalePressable';
-import { VirtualNumpad } from '../../components/capture/VirtualNumpad';
+import { DockedNumpad } from '../../components/capture/DockedNumpad';
+import { DateTimeFieldSheet } from '../../components/capture/DateTimeFieldSheet';
+import { useDateTimeFieldControl } from '../../components/capture/useDateTimeFieldControl';
 import { CategoryGlyph } from '../../components/capture/CategoryGlyph';
 import { EntryCurrencyPicker } from '../../components/capture/EntryCurrencyPicker';
 import { CategoryPickerSheet, type CaptureCategory } from '../../components/capture/CategoryPickerSheet';
+import { RecurringScheduleSection } from '../../components/capture/RecurringScheduleSection';
+import { MerchantHistoryInput } from '../../components/capture/MerchantHistoryInput';
 import { DuplicateWarningModal } from '../../components/expense/DuplicateWarningModal';
 import { databaseService } from '../../services/DatabaseService';
 import { notificationService } from '../../services/NotificationService';
 import { logger } from '../../utils/logger';
 import { useAchievements } from '../../components/ui/AchievementProvider';
 import { formatCurrency } from '../../utils/currency';
+import { clampTransactionDate, isFutureTransactionDate } from '../../utils/transactionDate';
+import { incomeDisplayName } from '../../utils/displayName';
+import { formatRecurrenceDays, type RecurrenceInterval } from '../../data/RecurringContracts';
 import { resolveIncomeSave, runCaptureSideEffects, type DuplicateMatch } from '../../data';
 
-const SWITCH_TRACK_WIDTH = 44;
-const SWITCH_TRACK_HEIGHT = 24;
-const SWITCH_KNOB = 20;
-const SWITCH_KNOB_TRAVEL = SWITCH_TRACK_WIDTH - SWITCH_KNOB - 4;
 const MAX_INT_DIGITS = 7;
 const CURSOR_HEIGHT = 32;
 
-// The S-15 recurring model only understands daily, weekly, monthly and custom
-// (types/database.ts:65, DatabaseService.getNextDueDate). The pair's Bi-Weekly
-// and Quarterly options would fall through to a one-day next-due date, so only
-// the supported intervals ship here and the omission is escalated.
-const RECURRENCE_OPTIONS = [
-  { value: 'monthly', label: 'Monthly' },
-  { value: 'weekly', label: 'Weekly' },
-] as const;
-
-function ToggleSwitch({
-  value,
-  onToggle,
-  label,
-}: {
-  value: boolean;
-  onToggle: () => void;
-  label: string;
-}) {
-  const ts = useThemeStyles();
-  const reduceMotion = useReduceMotion();
-  const progress = useSharedValue(value ? 1 : 0);
-
-  useEffect(() => {
-    progress.value = reduceMotion ? (value ? 1 : 0) : withTiming(value ? 1 : 0, { duration: 180 });
-  }, [value, progress, reduceMotion]);
-
-  const knobStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: progress.value * SWITCH_KNOB_TRAVEL }],
-  }));
-
-  return (
-    <ScalePressable
-      haptic={false}
-      accessibilityRole="switch"
-      accessibilityLabel={label}
-      accessibilityState={{ checked: value }}
-      onPress={() => { void Haptics.selectionAsync(); onToggle(); }}
-      style={[
-        styles.switchTrack,
-        { backgroundColor: value ? ts.text.primary : ts.bg.elevated, borderColor: ts.border.card },
-      ]}
-    >
-      <Animated.View style={[styles.switchKnob, knobStyle]} />
-    </ScalePressable>
-  );
-}
-
 export default function IncomeEntryScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{ origin?: string }>();
+  const params = useLocalSearchParams<{
+    origin?: string;
+    amount?: string;
+    source?: string;
+    note?: string;
+    category?: string;
+    date?: string;
+    transcript?: string;
+    uncertain?: string;
+  }>();
   const ts = useThemeStyles();
   const insets = useSafeAreaInsets();
   const reduceMotion = useReduceMotion();
@@ -104,20 +74,57 @@ export default function IncomeEntryScreen() {
   const { showToast } = useToast();
   const { checkForNewAchievements } = useAchievements();
 
-  const [enteredAt] = useState(() => Date.now());
-  const [amount, setAmount] = useState('0.00');
-  const [source, setSource] = useState('');
-  const [note, setNote] = useState('');
+  // Phase 21 M7. A voice draft arrives as prefill params and is always reviewed here
+  // before it can be saved.
+  const voiceTranscript = typeof params.transcript === 'string' && params.transcript.trim()
+    ? params.transcript.trim()
+    : null;
+  const uncertainFields = useMemo(() => {
+    const raw = typeof params.uncertain === 'string' ? params.uncertain : '';
+    return new Set(raw.split(',').map(value => value.trim().toLowerCase()).filter(Boolean));
+  }, [params.uncertain]);
+
+  const [amount, setAmount] = useState(() => {
+    const seeded = typeof params.amount === 'string' ? Number.parseFloat(params.amount) : Number.NaN;
+    return Number.isFinite(seeded) && seeded > 0 ? seeded.toFixed(2) : '0.00';
+  });
+  const [source, setSource] = useState(() => (typeof params.source === 'string' ? params.source : ''));
+  const [note, setNote] = useState(() => (typeof params.note === 'string' ? params.note : ''));
   const [selectedCategory, setSelectedCategory] = useState<CaptureCategory | null>(null);
   const [categories, setCategories] = useState<CaptureCategory[]>([]);
   const [categoryLoadFailed, setCategoryLoadFailed] = useState(false);
   const [isCategoryPickerVisible, setCategoryPickerVisible] = useState(false);
   const [isRecurring, setRecurring] = useState(false);
-  const [recurrenceInterval, setRecurrenceInterval] = useState<string>('monthly');
+  const [recurrenceInterval, setRecurrenceInterval] = useState<RecurrenceInterval>('monthly');
+  const [recurrenceDays, setRecurrenceDays] = useState<number[]>([]);
   const [selectedCurrency, setSelectedCurrency] = useState(currency);
   const [duplicateWarning, setDuplicateWarning] = useState<DuplicateMatch | null>(null);
   const [saving, setSaving] = useState<'idle' | 'checking' | 'saving'>('idle');
   const [saveFailed, setSaveFailed] = useState(false);
+  const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
+  // DEC-11-01, identical to the expense screen: the amount card owns the bottom until
+  // another control takes focus.
+  const [isAmountActive, setAmountActive] = useState(true);
+  const [isCurrencySheetOpen, setCurrencySheetOpen] = useState(false);
+  const [isTranscriptExpanded, setTranscriptExpanded] = useState(false);
+  // The date and time control is one shared implementation with the expense form.
+  const {
+    platform: dateTimePlatform,
+    value: enteredDate,
+    field: dateTimeField,
+    open: openDateTimeField,
+    dismiss: dismissDateTimeField,
+    done: doneDateTimeField,
+    switchMode: selectDateTimeMode,
+    handleChange: handleDateChange,
+  } = useDateTimeFieldControl(
+    typeof params.date === 'string' && Number.isFinite(Number(params.date)) ? new Date(Number(params.date)) : undefined,
+  );
+  const noteInputRef = useRef<TextInput>(null);
+  const scrollRef = useRef<ScrollView>(null);
+  const amountAnchorY = useRef(0);
+  const categoryAnchorY = useRef(0);
+  const recurringAnchorY = useRef(0);
 
   // The user's currency may resolve after the provider loads. Track whether the
   // picker was touched so a real manual choice is never clobbered.
@@ -135,8 +142,8 @@ export default function IncomeEntryScreen() {
       enterOpacity.value = 1;
       enterOffset.value = 0;
     } else {
-      enterOpacity.value = withTiming(1, { duration: 280 });
-      enterOffset.value = withTiming(0, { duration: 280 });
+      enterOpacity.value = withTiming(1, Motion.timing.reveal);
+      enterOffset.value = withTiming(0, Motion.timing.reveal);
     }
     // Shared values are stable refs; writing them here is intentional.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -148,7 +155,10 @@ export default function IncomeEntryScreen() {
       return;
     }
     cursorOpacity.value = withRepeat(
-      withSequence(withTiming(0.25, { duration: 800 }), withTiming(1, { duration: 800 })),
+      withSequence(
+        withTiming(0.25, { duration: Motion.duration.loop }),
+        withTiming(1, { duration: Motion.duration.loop }),
+      ),
       -1,
       true,
     );
@@ -160,10 +170,14 @@ export default function IncomeEntryScreen() {
       const items = await databaseService.getCategories();
       setCategories(items);
       setCategoryLoadFailed(false);
+      if (typeof params.category === 'string') {
+        const preselected = items.find(category => category.id === params.category) ?? null;
+        if (preselected) setSelectedCategory(preselected);
+      }
     } catch {
       setCategoryLoadFailed(true);
     }
-  }, []);
+  }, [params.category]);
 
   useEffect(() => {
     const timer = setTimeout(() => { void loadCategories(); }, 0);
@@ -179,14 +193,26 @@ export default function IncomeEntryScreen() {
 
   const parsedAmount = parseFloat(amount) || 0;
   const amountValid = parsedAmount > 0;
-  const sourceValid = source.trim().length > 0;
   const categoryValid = selectedCategory !== null;
-  const canSave = amountValid && sourceValid && categoryValid;
+  const customDaysInvalid = isRecurring && recurrenceInterval === 'custom' && recurrenceDays.length === 0;
   const busy = saving !== 'idle';
 
   const symbol = getCurrencySymbol(selectedCurrency);
-  const originLabel = typeof params.origin === 'string' && params.origin.trim() ? params.origin.trim() : null;
-  const dateLabel = `${isToday(enteredAt) ? 'Today' : format(enteredAt, 'EEE, MMM d')} · ${format(enteredAt, 'h:mm a')}`;
+  const dateLabel = `${isToday(enteredDate) ? 'Today' : format(enteredDate, 'EEE, MMM d')} · ${format(enteredDate, 'h:mm a')}`;
+  const amountUncertain = uncertainFields.has('amount');
+  // The voice contract names an income source `sourceName`. The param list is lowercased
+  // when it is read above, so the comparison key is `sourcename`; `source` and `merchant`
+  // stay as compatibility reads for drafts produced before that field name settled.
+  const sourceUncertain = uncertainFields.has('sourcename')
+    || uncertainFields.has('source')
+    || uncertainFields.has('merchant');
+  const categoryUncertain = uncertainFields.has('category');
+  const dateUncertain = uncertainFields.has('date');
+
+  // Validation speaks only after the user has tried to save, in the same pattern the
+  // expense form uses. Nothing is red on a freshly opened form.
+  const amountNeedsAttention = hasAttemptedSave && !amountValid;
+  const categoryNeedsAttention = hasAttemptedSave && !categoryValid;
 
   // Supported currencies come from the real conversion-rate map, never a local
   // hardcoded list. The active entry currency is always present even before the
@@ -201,17 +227,23 @@ export default function IncomeEntryScreen() {
     : CategoryTints.other;
   const tintColors = ts.isDark ? tint.dark : tint.light;
 
-  // Design line 1142: the source field shows a red border only once an amount is
-  // present and the source is still empty.
-  const sourceNeedsAttention = !sourceValid && parsedAmount > 0;
+  // Plain, constant, positive. It states the amount and currency it will save and never
+  // becomes a checklist of what is missing.
+  const saveLabel = amountValid
+    ? `Save Income (${formatCurrency(parsedAmount, selectedCurrency)})`
+    : 'Save Income';
 
-  const saveLabel = !amountValid
-    ? 'Enter an Amount'
-    : !sourceValid
-      ? 'Enter Income Source'
-      : !categoryValid
-        ? 'Select a Category'
-        : `Save Income (${formatCurrency(parsedAmount, selectedCurrency)})`;
+  const activateAmount = useCallback(() => {
+    Keyboard.dismiss();
+    noteInputRef.current?.blur();
+    setAmountActive(true);
+  }, []);
+
+  const deactivateAmount = useCallback(() => {
+    setAmountActive(false);
+  }, []);
+
+  const loadSourceHistory = useCallback(() => databaseService.getDistinctIncomeSources(), []);
 
   const handleKeyPress = useCallback((key: string) => {
     setAmount(prev => {
@@ -234,8 +266,18 @@ export default function IncomeEntryScreen() {
     });
   }, []);
 
+  // Phase 21 M5. A picked date is clamped to now before it reaches state.
+  const handleDateSelection = useCallback((event: unknown, next: Date) => {
+    const clamped = clampTransactionDate(next.getTime());
+    handleDateChange(event, new Date(clamped ?? Date.now()));
+  }, [handleDateChange]);
+
   const doSave = useCallback(async (allowDuplicate = false) => {
-    if (!selectedCategory) return;
+    setHasAttemptedSave(true);
+    if (!selectedCategory || parsedAmount <= 0) return;
+    const safeDate = isFutureTransactionDate(enteredDate.getTime())
+      ? (clampTransactionDate(enteredDate.getTime()) ?? Date.now())
+      : enteredDate.getTime();
     setSaveFailed(false);
     setSaving(allowDuplicate ? 'saving' : 'checking');
     const candidate = {
@@ -245,10 +287,11 @@ export default function IncomeEntryScreen() {
       amount: parsedAmount,
       currency: selectedCurrency,
       category: selectedCategory.id,
-      date: enteredAt,
+      date: safeDate,
       note: note.trim() || undefined,
       isRecurring,
       recurrenceInterval: isRecurring ? recurrenceInterval : undefined,
+      recurrenceDays: isRecurring && recurrenceInterval === 'custom' ? formatRecurrenceDays(recurrenceDays) : undefined,
     };
     try {
       const repository = await databaseService.getCaptureRepository();
@@ -267,18 +310,18 @@ export default function IncomeEntryScreen() {
       await runCaptureSideEffects(resolution, candidate, {
         onExpenseSaved: async () => undefined,
         // FR-11.3: income uses the income hook only, so it can never run the
-        // expense-only spend badge path. The check is streak/consistency-based in
-        // effect because income never changes expense aggregates.
+        // expense-only spend badge path.
         onIncomeSaved: checkForNewAchievements,
         scheduleNotification: (savedCandidate) => {
           if ('sourceName' in savedCandidate) {
-            notificationService.scheduleExpenseNotification(savedCandidate.sourceName, formatCurrency(savedCandidate.amount, savedCandidate.currency));
+            notificationService.scheduleIncomeNotification(incomeDisplayName(savedCandidate.sourceName), formatCurrency(savedCandidate.amount, savedCandidate.currency));
           }
         },
       });
       setSaving('idle');
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      showToast('Income saved', 'success');
+      // Plain success copy that still states exactly what was saved.
+      showToast(`Income saved: ${formatCurrency(parsedAmount, selectedCurrency)}`, 'success');
       router.back();
     } catch {
       logger.error('Failed to save income', 'save_failed');
@@ -286,32 +329,42 @@ export default function IncomeEntryScreen() {
       setSaveFailed(true);
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
     }
-  }, [source, parsedAmount, selectedCurrency, selectedCategory, note, enteredAt, isRecurring, recurrenceInterval, checkForNewAchievements, showToast, router]);
+  }, [source, parsedAmount, selectedCurrency, selectedCategory, note, enteredDate, isRecurring, recurrenceInterval, recurrenceDays, checkForNewAchievements, showToast, router]);
 
+  // Phase 21 M4 (Issue 6). The button is always tappable unless a save is already in
+  // flight. Validation speaks on press.
   const handleSave = useCallback(() => {
-    if (!canSave || busy) return;
+    if (busy) return;
+    setHasAttemptedSave(true);
+    if (!amountValid || !categoryValid || customDaysInvalid) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      const target = !amountValid
+        ? amountAnchorY.current
+        : !categoryValid
+          ? categoryAnchorY.current
+          : recurringAnchorY.current;
+      scrollRef.current?.scrollTo({ y: Math.max(0, target - Spacing.s4), animated: true });
+      return;
+    }
     void doSave(false);
-  }, [canSave, busy, doSave]);
+  }, [amountValid, busy, categoryValid, customDaysInvalid, doSave]);
 
   const handleCancel = useCallback(() => {
     void Haptics.selectionAsync();
     router.back();
   }, [router]);
 
-  const clearSource = useCallback(() => {
-    setSource('');
-    void Haptics.selectionAsync();
-  }, []);
-
   const selectCurrency = useCallback((code: string) => {
     currencyTouched.current = true;
     setSelectedCurrency(code);
+    setCurrencySheetOpen(false);
   }, []);
 
   const openCategory = useCallback(() => {
     void Haptics.selectionAsync();
+    deactivateAmount();
     setCategoryPickerVisible(true);
-  }, []);
+  }, [deactivateAmount]);
 
   return (
     <SafeAreaView edges={['top']} style={[styles.screen, { backgroundColor: ts.bg.screen }]}>
@@ -331,22 +384,23 @@ export default function IncomeEntryScreen() {
             <Text accessibilityRole="header" style={[Typography.headlineMd, { color: ts.text.onSurface }]} numberOfLines={1}>
               Add Income
             </Text>
-            {originLabel ? (
-              <Text numberOfLines={1} style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>{`From ${originLabel}`}</Text>
-            ) : null}
           </View>
 
-          <View
-            accessibilityLabel={`Entry currency ${selectedCurrency}`}
+          <Pressable
+            onPress={() => { void Haptics.selectionAsync(); deactivateAmount(); setCurrencySheetOpen(true); }}
+            accessibilityRole="button"
+            accessibilityLabel={`Entry currency ${selectedCurrency}. Change currency`}
             style={[styles.currencyChip, { backgroundColor: ts.raw.purple100, borderColor: ts.border.primary20 }]}
           >
             <Text numberOfLines={1} adjustsFontSizeToFit style={[Typography.micro, { fontFamily: 'Manrope_700Bold', color: ts.text.primary }]}>
               {`${selectedCurrency} ${symbol}`}
             </Text>
-          </View>
+            <ChevronDown size={12} color={ts.text.primary} />
+          </Pressable>
         </View>
 
         <ScrollView
+          ref={scrollRef}
           style={styles.flex}
           contentContainerStyle={styles.body}
           keyboardShouldPersistTaps="handled"
@@ -364,82 +418,112 @@ export default function IncomeEntryScreen() {
               </View>
             ) : null}
 
-            <View
-              accessibilityLabel="Income amount"
-              style={[styles.card, styles.heroCard, { backgroundColor: ts.bg.surface, borderColor: ts.isDark ? ts.raw.outline : 'transparent' }]}
-            >
-              <View style={styles.rowBetween}>
-                <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>Income Amount</Text>
-                <View style={[styles.inflowTag, { backgroundColor: ts.raw.successContainer, borderColor: ts.raw.successBorder }]}>
-                  <Text style={[Typography.micro, { fontFamily: 'Manrope_700Bold', color: ts.raw.successText }]}>+ Cash Inflow</Text>
-                </View>
+            {voiceTranscript ? (
+              <View style={[styles.card, { backgroundColor: ts.bg.surface, borderColor: ts.border.primary20 }]}>
+                <Pressable
+                  onPress={() => { void Haptics.selectionAsync(); setTranscriptExpanded(value => !value); }}
+                  accessibilityRole="button"
+                  accessibilityLabel={isTranscriptExpanded ? 'Hide what you said' : 'Show what you said'}
+                  accessibilityState={{ expanded: isTranscriptExpanded }}
+                  style={styles.transcriptHeader}
+                >
+                  <View style={[styles.toggleIcon, { backgroundColor: ts.raw.purple100 }]}>
+                    <Mic size={14} color={ts.text.primary} />
+                  </View>
+                  <View style={styles.flex}>
+                    <Text style={[Typography.labelBold, { color: ts.text.onSurface }]}>Spoken note</Text>
+                    <Text numberOfLines={1} style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>
+                      {uncertainFields.size > 0 ? 'Some fields were guessed. Check them before saving.' : 'Check the draft before saving.'}
+                    </Text>
+                  </View>
+                  {isTranscriptExpanded ? <ChevronUp size={18} color={ts.icon.muted} /> : <ChevronDown size={18} color={ts.icon.muted} />}
+                </Pressable>
+                {isTranscriptExpanded ? (
+                  <Text style={[Typography.bodyRegular, styles.transcriptBody, { color: ts.text.onSurfaceVariant }]}>
+                    {voiceTranscript}
+                  </Text>
+                ) : null}
               </View>
-              <View style={styles.amountRow}>
-                <Text style={[Typography.headlineSm, { color: ts.isDark ? ts.raw.primaryBorder : ts.text.onSurface }]}>{symbol}</Text>
-                <Text numberOfLines={1} adjustsFontSizeToFit style={[Typography.displayLg, styles.amountValue, { color: ts.text.onSurface }]}>
-                  {amount}
-                </Text>
-                <Animated.View style={[styles.cursor, { backgroundColor: ts.text.primary }, cursorStyle]} />
-              </View>
-              <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, textAlign: 'center' }]}>
-                Tap to enter via shared virtual numpad below
-              </Text>
-            </View>
+            ) : null}
 
-            <View style={styles.currencySection}>
-              <Text style={[Typography.labelMd, styles.sectionLabel, { color: ts.text.onSurfaceVariant }]}>Entry Currency</Text>
-              <EntryCurrencyPicker value={selectedCurrency} options={currencyOptions} onSelect={selectCurrency} />
+            <View onLayout={event => { amountAnchorY.current = event.nativeEvent.layout.y; }}>
+              <Pressable
+                onPress={activateAmount}
+                accessibilityRole="button"
+                accessibilityLabel={`Income amount ${amount} ${selectedCurrency}. Tap to type with the keypad`}
+                accessibilityState={{ selected: isAmountActive }}
+                style={[
+                  styles.card,
+                  styles.heroCard,
+                  {
+                    backgroundColor: ts.bg.surface,
+                    borderColor: amountNeedsAttention
+                      ? ts.border.error20
+                      : amountUncertain
+                        ? ts.raw.warningBorder
+                        : ts.raw.successBorder,
+                  },
+                ]}
+              >
+                <View style={styles.rowBetween}>
+                  <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>Income Amount</Text>
+                  {amountNeedsAttention ? (
+                    <Text style={[Typography.micro, { color: ts.text.error }]}>Add the amount you received</Text>
+                  ) : amountUncertain ? (
+                    <Text style={[Typography.micro, { color: ts.raw.warningContainerText }]}>Check this amount</Text>
+                  ) : (
+                    <View style={[styles.inflowTag, { backgroundColor: ts.raw.successContainer, borderColor: ts.raw.successBorder }]}>
+                      <Text style={[Typography.micro, { fontFamily: 'Manrope_700Bold', color: ts.raw.successText }]}>+ Cash Inflow</Text>
+                    </View>
+                  )}
+                </View>
+                <View style={styles.amountRow}>
+                  <Text style={[Typography.headlineSm, { color: ts.isDark ? ts.raw.primaryBorder : ts.text.onSurface }]}>{symbol}</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit style={[Typography.displayLg, styles.amountValue, { color: ts.text.onSurface }]}>
+                    {amount}
+                  </Text>
+                  {isAmountActive ? <Animated.View style={[styles.cursor, { backgroundColor: ts.text.primary }, cursorStyle]} /> : null}
+                </View>
+              </Pressable>
             </View>
 
             <View style={styles.fieldBlock}>
               <View style={styles.fieldLabelRow}>
-                <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>
-                  Income Source <Text style={{ color: ts.text.error }}>*</Text>
+                <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>Income Source</Text>
+                <Text style={[Typography.micro, { color: sourceUncertain ? ts.raw.warningContainerText : ts.text.onSurfaceVariant }]}>
+                  {sourceUncertain ? 'Check this name' : 'Optional'}
                 </Text>
-                {sourceNeedsAttention ? (
-                  <Text style={[Typography.micro, { color: ts.text.error }]}>Required to save</Text>
-                ) : null}
               </View>
-              <View style={[styles.inputRow, { backgroundColor: ts.bg.surface, borderColor: sourceNeedsAttention ? ts.border.error20 : ts.border.card }]}>
-                <View style={[styles.inputIcon, { backgroundColor: ts.raw.purple100 }]}>
-                  <Briefcase size={14} color={ts.text.primary} />
-                </View>
-                <TextInput
-                  value={source}
-                  onChangeText={setSource}
-                  placeholder="e.g. Employer, Client, Investment, Gift"
-                  placeholderTextColor={ts.text.onSurfaceVariant}
-                  selectionColor={ts.raw.primary}
-                  accessibilityLabel="Income source"
-                  style={[styles.input, Typography.bodyBold, { color: ts.text.onSurface }]}
-                />
-                {source.length > 0 ? (
-                  <ScalePressable
-                    haptic={false}
-                    accessibilityRole="button"
-                    accessibilityLabel="Clear income source"
-                    onPress={clearSource}
-                    style={styles.clearButton}
-                  >
-                    <X size={16} color={ts.text.onSurfaceVariant} />
-                  </ScalePressable>
-                ) : null}
-              </View>
+              <MerchantHistoryInput
+                value={source}
+                onChangeText={setSource}
+                loadHistory={loadSourceHistory}
+                placeholder="e.g. Employer, Client, Investment, Gift"
+                accessibilityLabel="Income source, optional"
+                onFocus={deactivateAmount}
+                leadingIcon={(
+                  <View style={[styles.inputIcon, { backgroundColor: ts.raw.purple100 }]}>
+                    <Briefcase size={14} color={ts.text.primary} />
+                  </View>
+                )}
+              />
             </View>
 
-            <View style={styles.fieldBlock}>
+            <View onLayout={event => { categoryAnchorY.current = event.nativeEvent.layout.y; }} style={styles.fieldBlock}>
               <View style={styles.fieldLabelRow}>
                 <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>Category</Text>
-                <Text style={[Typography.micro, { color: categoryValid ? ts.text.primary : ts.raw.warning }]}>
-                  {categoryValid ? 'Selected' : 'Required'}
-                </Text>
+                {categoryNeedsAttention ? (
+                  <Text style={[Typography.micro, { color: ts.text.error }]}>Pick a category</Text>
+                ) : categoryUncertain ? (
+                  <Text style={[Typography.micro, { color: ts.raw.warningContainerText }]}>Check this category</Text>
+                ) : null}
               </View>
               <ScalePressable
                 haptic={false}
                 accessibilityRole="button"
                 accessibilityLabel={selectedCategory ? `Category, ${selectedCategory.title}. Change category` : 'Select category'}
                 onPress={openCategory}
-                style={[styles.categoryChip, { backgroundColor: ts.bg.surface, borderColor: ts.border.card }]}
+                style={[styles.categoryChip, { backgroundColor: ts.bg.surface, borderColor: categoryNeedsAttention ? ts.border.error20 : categoryUncertain ? ts.raw.warningBorder : ts.border.card }]}
               >
                 <View style={[styles.categoryIcon, { backgroundColor: tintColors[0] }]}>
                   <CategoryGlyph iconName={selectedCategory?.icon_name} size={20} color={tintColors[1]} />
@@ -466,20 +550,29 @@ export default function IncomeEntryScreen() {
               ) : null}
             </View>
 
-            <View style={[styles.card, styles.dateCard, { backgroundColor: ts.bg.surface, borderColor: ts.border.card }]}>
+            <ScalePressable
+              haptic={false}
+              accessibilityRole="button"
+              accessibilityLabel={`Date and time: ${dateLabel}. Tap to change`}
+              onPress={() => { void Haptics.selectionAsync(); deactivateAmount(); openDateTimeField(); }}
+              style={[styles.card, styles.dateCard, { backgroundColor: ts.bg.surface, borderColor: dateUncertain ? ts.raw.warningBorder : ts.border.card }]}
+            >
               <View style={styles.dateLeft}>
                 <View style={[styles.dateIcon, { backgroundColor: ts.raw.purple100 }]}>
                   <Calendar size={16} color={ts.text.primary} />
                 </View>
                 <View style={styles.flex}>
                   <Text style={[Typography.labelMd, { color: ts.text.onSurface }]}>Date & Time</Text>
-                  <Text numberOfLines={1} style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>{dateLabel}</Text>
+                  <Text numberOfLines={1} style={[Typography.micro, { color: dateUncertain ? ts.raw.warningContainerText : ts.text.onSurfaceVariant }]}>
+                    {dateUncertain ? `${dateLabel} · check this` : dateLabel}
+                  </Text>
                 </View>
               </View>
-              <View style={[styles.autoPill, { backgroundColor: ts.bg.elevated }]}>
-                <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>Auto</Text>
+              <View style={styles.changeRow}>
+                <Text style={[Typography.labelMd, { color: ts.text.primary }]}>Change</Text>
+                <ChevronRight size={16} color={ts.text.primary} />
               </View>
-            </View>
+            </ScalePressable>
 
             <View style={styles.fieldBlock}>
               <View style={styles.fieldLabelRow}>
@@ -488,8 +581,10 @@ export default function IncomeEntryScreen() {
               </View>
               <View style={[styles.inputRow, { backgroundColor: ts.bg.surface, borderColor: ts.border.card }]}>
                 <TextInput
+                  ref={noteInputRef}
                   value={note}
                   onChangeText={setNote}
+                  onFocus={deactivateAmount}
                   placeholder="Add deposit notes or invoice #..."
                   placeholderTextColor={ts.text.onSurfaceVariant}
                   selectionColor={ts.raw.primary}
@@ -499,65 +594,28 @@ export default function IncomeEntryScreen() {
               </View>
             </View>
 
-            <View style={[styles.card, styles.recurringCard, { backgroundColor: ts.bg.surface, borderColor: ts.border.card }]}>
-              <View style={styles.toggleRow}>
-                <View style={styles.toggleLeft}>
-                  <View style={[styles.toggleIcon, { backgroundColor: ts.raw.purple100 }]}>
-                    <Repeat size={14} color={ts.text.primary} />
-                  </View>
-                  <View style={styles.flex}>
-                    <Text style={[Typography.labelBold, { color: ts.text.onSurface }]}>Recurring Income</Text>
-                    <Text numberOfLines={1} style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>Shared S-15 recurring model</Text>
-                  </View>
-                </View>
-                <ToggleSwitch
-                  value={isRecurring}
-                  onToggle={() => setRecurring(value => !value)}
-                  label="Recurring income"
-                />
-              </View>
-
-              {isRecurring ? (
-                <View style={[styles.frequencyRow, { borderTopColor: ts.border.card }]}>
-                  <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant }]}>Frequency:</Text>
-                  <View accessibilityRole="radiogroup" style={styles.frequencyOptions}>
-                    {RECURRENCE_OPTIONS.map(option => {
-                      const selected = recurrenceInterval === option.value;
-                      return (
-                        <ScalePressable
-                          key={option.value}
-                          haptic={false}
-                          accessibilityRole="radio"
-                          accessibilityState={{ selected }}
-                          accessibilityLabel={option.label}
-                          onPress={() => { void Haptics.selectionAsync(); setRecurrenceInterval(option.value); }}
-                          style={[styles.frequencyButton, { backgroundColor: selected ? ts.bg.primary : ts.bg.screen }]}
-                        >
-                          <Text style={[Typography.micro, { fontFamily: 'Manrope_700Bold', color: selected ? ts.text.white : ts.text.onSurfaceVariant }]}>
-                            {option.label}
-                          </Text>
-                        </ScalePressable>
-                      );
-                    })}
-                  </View>
-                </View>
-              ) : null}
+            <View onLayout={event => { recurringAnchorY.current = event.nativeEvent.layout.y; }}>
+              <RecurringScheduleSection
+                enabled={isRecurring}
+                onToggle={next => { deactivateAmount(); setRecurring(next); }}
+                interval={recurrenceInterval}
+                onIntervalChange={next => { deactivateAmount(); setRecurrenceInterval(next); }}
+                recurrenceDays={recurrenceDays}
+                onRecurrenceDaysChange={next => { deactivateAmount(); setRecurrenceDays(next); }}
+                anchorDate={enteredDate.getTime()}
+                title="Recurring Income"
+                idleSubtitle="Same schedule the recurring screen uses"
+                showDayError={hasAttemptedSave}
+              />
             </View>
 
-            <View style={styles.keypadSection}>
-              <VirtualNumpad onKeyPress={handleKeyPress} />
-            </View>
           </Animated.View>
         </ScrollView>
 
-        <View style={styles.footer} pointerEvents="box-none">
-          <LinearGradient
-            colors={[`${ts.bg.screen}00`, ts.bg.screen]}
-            locations={[0, 0.6]}
-            style={StyleSheet.absoluteFill}
-            pointerEvents="none"
-          />
-          <View style={[styles.footerContent, { paddingBottom: Math.max(Spacing.s5, insets.bottom) }]}>
+        {isAmountActive ? <DockedNumpad onKeyPress={handleKeyPress} onDone={deactivateAmount} /> : null}
+
+        <View style={[styles.footer, { backgroundColor: ts.bg.screen, borderTopColor: ts.border.subtle }]}>
+          <View style={[styles.footerContent, { paddingBottom: Math.max(Spacing.s4, insets.bottom) }]}>
             <View style={styles.actionRow}>
               <View style={styles.cancelSlot}>
                 <PeachButton
@@ -576,7 +634,7 @@ export default function IncomeEntryScreen() {
                   size="xl"
                   fullWidth
                   onPress={handleSave}
-                  disabled={!canSave || busy}
+                  disabled={busy}
                   isLoading={busy}
                   adjustsLabelFontSize
                 />
@@ -584,6 +642,17 @@ export default function IncomeEntryScreen() {
             </View>
           </View>
         </View>
+
+        {dateTimePlatform === 'android' && dateTimeField.visible ? (
+          <DateTimePicker
+            value={enteredDate}
+            mode={dateTimeField.mode}
+            is24Hour={false}
+            maximumDate={new Date()}
+            onValueChange={handleDateSelection}
+            onDismiss={dismissDateTimeField}
+          />
+        ) : null}
       </KeyboardAvoidingView>
 
       <CategoryPickerSheet
@@ -594,7 +663,47 @@ export default function IncomeEntryScreen() {
         originLabel={source.trim() || undefined}
         originAmount={parsedAmount > 0 ? formatCurrency(parsedAmount, selectedCurrency) : undefined}
         onSelect={(category) => { setSelectedCategory(category); setCategoryPickerVisible(false); }}
+        onCategoryCreated={(category) => {
+          setCategories(current => (current.some(item => item.id === category.id) ? current : [...current, category]));
+          setSelectedCategory(category);
+        }}
         onClose={() => setCategoryPickerVisible(false)}
+      />
+
+      {/* One currency control on this screen: the header chip opens this sheet. */}
+      <Modal visible={isCurrencySheetOpen} transparent animationType="slide" onRequestClose={() => setCurrencySheetOpen(false)}>
+        <View style={[styles.sheetScrim, { backgroundColor: ts.bg.overlay }]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setCurrencySheetOpen(false)} accessibilityLabel="Dismiss currency picker" />
+          <View
+            accessibilityViewIsModal
+            style={[styles.sheet, { backgroundColor: ts.raw.surface, borderColor: ts.border.card, paddingBottom: Math.max(Spacing.s4, insets.bottom) }]}
+          >
+            <View style={[styles.sheetHandle, { backgroundColor: ts.raw.outline }]} />
+            <View style={styles.sheetHeader}>
+              <View style={styles.flex}>
+                <Text accessibilityRole="header" style={[Typography.headlineMd, { color: ts.text.onSurface }]}>Entry currency</Text>
+                <Text style={[Typography.micro, { color: ts.text.onSurfaceVariant, marginTop: 2 }]}>
+                  This decides the currency this deposit is saved in.
+                </Text>
+              </View>
+              <Pressable onPress={() => setCurrencySheetOpen(false)} accessibilityRole="button" accessibilityLabel="Close currency picker" hitSlop={8} style={styles.sheetClose}>
+                <Text style={[Typography.labelMd, { color: ts.text.onSurfaceVariant }]}>Close</Text>
+              </Pressable>
+            </View>
+            <EntryCurrencyPicker value={selectedCurrency} options={currencyOptions} onSelect={selectCurrency} maxVisible={8} />
+          </View>
+        </View>
+      </Modal>
+
+      <DateTimeFieldSheet
+        visible={dateTimePlatform === 'ios' && dateTimeField.visible}
+        value={enteredDate}
+        mode={dateTimeField.mode}
+        maximumDate={new Date()}
+        onValueChange={handleDateSelection}
+        onDismiss={dismissDateTimeField}
+        onSwitchMode={selectDateTimeMode}
+        onDone={doneDateTimeField}
       />
 
       {duplicateWarning ? (
@@ -607,7 +716,7 @@ export default function IncomeEntryScreen() {
             currency: selectedCurrency,
             category: selectedCategory?.id ?? '',
             type: 'income',
-            date: enteredAt,
+            date: enteredDate.getTime(),
           }}
           onSaveAnyway={() => { setDuplicateWarning(null); void doSave(true); }}
           onDiscard={() => { setDuplicateWarning(null); showToast('Duplicate discarded', 'info'); }}
@@ -640,6 +749,8 @@ const styles = StyleSheet.create({
   },
   headerCenter: { flex: 1, minWidth: 0, alignItems: 'center' },
   currencyChip: {
+    flexDirection: 'row',
+    gap: Spacing.s1,
     minWidth: 44,
     minHeight: 44,
     paddingHorizontal: Spacing.s3,
@@ -649,7 +760,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     flexShrink: 0,
   },
-  body: { paddingHorizontal: Spacing.s5, paddingTop: Spacing.s2, paddingBottom: 168, gap: Spacing.s3 },
+  // The body no longer reserves space for a floating action bar: the dock and the
+  // action bar are layout siblings under the scroll view.
+  body: { paddingHorizontal: Spacing.s5, paddingTop: Spacing.s2, paddingBottom: Spacing.s6, gap: Spacing.s3 },
   stack: { gap: Spacing.s3 },
   card: { borderWidth: 1, borderRadius: Radii.lg, padding: Spacing.s4, gap: Spacing.s2 },
   heroCard: { borderRadius: Radii.xl, borderWidth: 2, padding: Spacing.s5 },
@@ -674,22 +787,18 @@ const styles = StyleSheet.create({
   amountRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: Spacing.s2 },
   amountValue: { fontVariant: ['tabular-nums'], marginLeft: Spacing.s1 },
   cursor: { width: 2, height: CURSOR_HEIGHT, borderRadius: 1, marginLeft: 2 },
-  currencySection: { gap: Spacing.s2, paddingHorizontal: Spacing.s1 },
-  sectionLabel: { fontFamily: 'Manrope_600SemiBold' },
   inputRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.s3,
     borderRadius: Radii.lg,
     borderWidth: 1,
-    borderColor: 'transparent',
     paddingHorizontal: Spacing.s4,
     paddingVertical: Spacing.s2,
     minHeight: 44,
   },
   inputIcon: { width: 28, height: 28, borderRadius: Radii.sm, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   input: { flex: 1, minWidth: 0, paddingVertical: Spacing.s2 },
-  clearButton: { paddingHorizontal: Spacing.s2, minHeight: 44, justifyContent: 'center' },
   categoryChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -704,43 +813,27 @@ const styles = StyleSheet.create({
   dateCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   dateLeft: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s3, flex: 1, minWidth: 0 },
   dateIcon: { width: 32, height: 32, borderRadius: Radii.sm, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  autoPill: { paddingHorizontal: Spacing.s3, paddingVertical: Spacing.s1, borderRadius: Radii.full },
-  recurringCard: { gap: Spacing.s3 },
-  toggleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.s3 },
-  toggleLeft: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s3, flex: 1, minWidth: 0 },
   toggleIcon: { width: 28, height: 28, borderRadius: Radii.sm, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  switchTrack: {
-    width: SWITCH_TRACK_WIDTH,
-    height: SWITCH_TRACK_HEIGHT,
-    borderRadius: Radii.full,
-    borderWidth: 1,
-    padding: 2,
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  switchKnob: {
-    width: SWITCH_KNOB,
-    height: SWITCH_KNOB,
-    borderRadius: Radii.full,
-    backgroundColor: Colors.white,
-  },
-  frequencyRow: {
-    borderTopWidth: 1,
-    borderStyle: 'dashed',
-    paddingTop: Spacing.s2,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.s2,
-  },
-  frequencyOptions: { flexDirection: 'row', gap: Spacing.s2 },
-  frequencyButton: { paddingHorizontal: Spacing.s3, paddingVertical: Spacing.s2, borderRadius: Radii.sm, minHeight: 44, justifyContent: 'center' },
-  keypadSection: { marginTop: Spacing.s2 },
+  transcriptHeader: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s3, minHeight: 44 },
+  transcriptBody: { marginTop: Spacing.s1 },
   errorBox: { borderWidth: 1, borderRadius: Radii.md, padding: Spacing.s3, gap: Spacing.s2 },
   retry: { minHeight: 44, justifyContent: 'center' },
-  footer: { position: 'absolute', left: 0, right: 0, bottom: 0 },
-  footerContent: { paddingHorizontal: Spacing.s4, paddingTop: Spacing.s6 },
+  footer: { borderTopWidth: 1 },
+  footerContent: { paddingHorizontal: Spacing.s4, paddingTop: Spacing.s3 },
   actionRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.s3 },
   cancelSlot: { width: '32%' },
   saveSlot: { flex: 1 },
+  sheetScrim: { flex: 1, justifyContent: 'flex-end' },
+  sheet: {
+    width: '100%',
+    borderTopLeftRadius: Radii.xxl,
+    borderTopRightRadius: Radii.xxl,
+    borderTopWidth: 1,
+    paddingTop: Spacing.s3,
+    paddingHorizontal: Spacing.s5,
+    gap: Spacing.s3,
+  },
+  sheetHandle: { width: 40, height: 6, borderRadius: Radii.full, alignSelf: 'center' },
+  sheetHeader: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: Spacing.s3 },
+  sheetClose: { minHeight: 44, justifyContent: 'center' },
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildConfirmationNotificationTitle,
   buildExpenseNotificationBody,
   isAmountVisible,
   resolveAmountVisibility,
@@ -49,5 +50,51 @@ describe('expense notification body', () => {
     expect(body).toBe('Cafe One\nCafe Two');
     expect(body).not.toContain('10.00');
     expect(body).not.toContain('20.00');
+  });
+
+  it('respects hidden amounts for income notification entries', () => {
+    const incomeBatch = [{ merchant: 'Acme Payroll', amount: 'NGN 500.00', kind: 'income' as const }];
+    expect(buildExpenseNotificationBody(incomeBatch, true)).toBe('Acme Payroll - NGN 500.00');
+    expect(buildExpenseNotificationBody(incomeBatch, false)).toBe('Acme Payroll');
+  });
+});
+
+describe('confirmation notification title (Phase 20 M3)', () => {
+  it('returns Expense Recorded and N Expenses Recorded for expense-only batches', () => {
+    expect(buildConfirmationNotificationTitle([{ merchant: 'Corner Market', amount: 'NGN 250' }])).toBe('Expense Recorded');
+    expect(
+      buildConfirmationNotificationTitle([
+        { merchant: 'Corner Market', amount: 'NGN 250', kind: 'expense' },
+        { merchant: 'Metro Transit', amount: 'NGN 400', kind: 'expense' },
+      ]),
+    ).toBe('2 Expenses Recorded');
+  });
+
+  it('returns Income Recorded and N Incomes Recorded for income-only batches', () => {
+    expect(
+      buildConfirmationNotificationTitle([{ merchant: 'Acme Payroll', amount: 'NGN 500', kind: 'income' }]),
+    ).toBe('Income Recorded');
+    expect(
+      buildConfirmationNotificationTitle([
+        { merchant: 'Acme Payroll', amount: 'NGN 500', kind: 'income' },
+        { merchant: 'Design Retainer', amount: 'NGN 1,500', kind: 'income' },
+      ]),
+    ).toBe('2 Incomes Recorded');
+  });
+
+  it('returns N Transactions Recorded for mixed expense and income batches', () => {
+    expect(
+      buildConfirmationNotificationTitle([
+        { merchant: 'Corner Market', amount: 'NGN 250', kind: 'expense' },
+        { merchant: 'Acme Payroll', amount: 'NGN 500', kind: 'income' },
+      ]),
+    ).toBe('2 Transactions Recorded');
+    expect(
+      buildConfirmationNotificationTitle([
+        { merchant: 'Corner Market', amount: 'NGN 250', kind: 'expense' },
+        { merchant: 'Acme Payroll', amount: 'NGN 500', kind: 'income' },
+        { merchant: 'Metro Transit', amount: 'NGN 300', kind: 'expense' },
+      ]),
+    ).toBe('3 Transactions Recorded');
   });
 });
